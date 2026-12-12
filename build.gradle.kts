@@ -9,7 +9,7 @@ description = "Regenerate inactive wilderness chunks using the original terrain 
 
 repositories {
     mavenCentral()
-    maven("https://repo.rus-crafting.ru/grocermc/")
+    maven("https://repo.rus-crafting.ru/grocermc/") { content { includeGroup("ru.ruscrafting.arc") } }
     maven("https://repo.papermc.io/repository/maven-public/")
     maven("https://jitpack.io") { content { includeGroup("com.github.angeschossen") } }
     maven("https://maven.enginehub.org/repo/")

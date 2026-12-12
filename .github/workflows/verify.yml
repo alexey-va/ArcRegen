@@ -13,4 +13,12 @@ jobs:
           java-version: '25'
       - uses: alexey-va/arc-core/.github/actions/verify-consumer@6a0627e15e971fc30bc48df320e0deb37bd26fc8
       - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
-      - run: ./gradlew check shadowJar
+      # The release repository is not reachable from all hosted runners.
+      - name: Check out the sources of arc-core 2.7.91
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: alexey-va/arc-core
+          ref: 6a0627e15e971fc30bc48df320e0deb37bd26fc8
+          path: .ci/arc-core
+          persist-credentials: false
+      - run: ./gradlew --include-build .ci/arc-core -PpublicationGroup=ru.ruscrafting.arc -PreleaseVersion=2.7.91 check shadowJar
