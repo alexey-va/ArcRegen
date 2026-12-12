@@ -1,0 +1,21 @@
+# No automatic edits until you explicitly bind a world to a dedicated reference.
+# Use the actual Bukkit names or keys of two independently generated worlds.
+# Only tracked player changes expire. Merely loading a chunk never schedules it.
+# worlds:
+#   - target: survival
+#     reference: iris:survivalref
+#     inactivity-hours: 720
+#     unclaim-hours: 48
+#   - target: vanilla
+#     reference: vanillaref
+#     inactivity-hours: 720
+# Set either timer to zero to disable that trigger. Keep the reference world pristine.
+worlds: []
+player-radius: 2
+claim-radius: 2
+queue-interval-ticks: 40
+max-block-changes: 8192
+max-biome-changes: 64
+tick-budget-ms: 2
+# 3.9.2 cannot prove which historical pack generated an existing chunk.
+allow-legacy-iris: false

@@ -1,0 +1,16 @@
+name: ArcRegen
+version: '${version}'
+main: ru.arc.regen.ArcRegenPlugin
+api-version: '1.21.11'
+authors: [RusCrafting]
+description: Restore inactive wilderness chunks from a clean, independent world
+depend: [ArcCore]
+softdepend: [Iris, Lands, WorldGuard, WorldEdit, FastAsyncWorldEdit]
+commands:
+  arcregen:
+    description: Проверка и восстановление чанка
+    permission: arcregen.admin
+    usage: /arcregen status
+permissions:
+  arcregen.admin:
+    default: op

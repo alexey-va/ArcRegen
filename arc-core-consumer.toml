@@ -1,0 +1,4 @@
+schema = 1
+platform = "paper"
+core_version = "2.7.91"
+capabilities = ["atomic-files", "chunk-tickets", "coalesced-writes", "health", "localized-text", "logging", "paper-block-protection", "paper-testing", "runtime", "scheduling"]
