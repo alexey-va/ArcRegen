@@ -27,29 +27,70 @@ import org.bukkit.plugin.java.JavaPlugin
 import ru.arc.paper.protection.PaperBlockProtection
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
+import java.security.MessageDigest
+import java.util.HexFormat
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
-class ChunkGuards(plugin: JavaPlugin) {
-    private val lands = OptionalClaimGuard(plugin, "Lands", "me.angeschossen.lands.api.LandsIntegration", "lands_unavailable") { provider ->
-        LandsClaims(plugin, provider)
+data class ClaimStatus(
+    val rejection: String? = null,
+    val lands: Boolean = false,
+    val worldGuard: Boolean = false,
+    val fingerprint: String = "",
+) {
+    val claimed get() = lands || worldGuard
+
+    internal fun blockingReason(allowedClaims: ClaimStatus? = null): String? {
+        rejection?.let { return it }
+        if (allowedClaims != null) return if (this == allowedClaims) null else "claims_changed"
+        return when {
+            lands -> "lands_claim"
+            worldGuard -> "worldguard_region"
+            else -> null
+        }
     }
-    private val worldGuard = OptionalClaimGuard(plugin, "WorldGuard", "com.sk89q.worldguard.WorldGuard", "worldguard_unavailable") {
-        WorldGuardClaims()
-    }
+}
+
+class ChunkGuards internal constructor(private val lands: ClaimGuard, private val worldGuard: ClaimGuard) {
+    constructor(plugin: JavaPlugin) : this(
+        OptionalClaimGuard(plugin, "Lands", "me.angeschossen.lands.api.LandsIntegration", "lands_unavailable") { provider ->
+            LandsClaims(plugin, provider)
+        },
+        OptionalClaimGuard(plugin, "WorldGuard", "com.sk89q.worldguard.WorldGuard", "worldguard_unavailable") {
+            WorldGuardClaims()
+        },
+    )
 
     fun claimRejection(
         world: World, x: Int, z: Int, claimRadius: Int, requireLands: Boolean = false, requireWorldGuard: Boolean = false,
-    ): String? {
-        if (!Bukkit.isPrimaryThread()) return "off_thread"
-        if (claimRadius !in 0..8) return "invalid_claim_radius"
-        return lands.rejection(world, x, z, claimRadius, requireLands)
-            ?: worldGuard.rejection(world, x, z, 0, requireWorldGuard)
+    ): String? = readClaims(world, x, z, claimRadius, requireLands, requireWorldGuard, withFingerprint = false).blockingReason()
+
+    fun claimStatus(
+        world: World, x: Int, z: Int, claimRadius: Int, requireLands: Boolean, requireWorldGuard: Boolean,
+    ): ClaimStatus = readClaims(world, x, z, claimRadius, requireLands, requireWorldGuard, withFingerprint = true)
+
+    private fun readClaims(
+        world: World, x: Int, z: Int, claimRadius: Int, requireLands: Boolean, requireWorldGuard: Boolean,
+        withFingerprint: Boolean,
+    ): ClaimStatus {
+        if (!Bukkit.isPrimaryThread()) return ClaimStatus(rejection = "off_thread")
+        if (claimRadius !in 0..8) return ClaimStatus(rejection = "invalid_claim_radius")
+        val land = lands.status(world, x, z, claimRadius, requireLands, withFingerprint)
+        if (!withFingerprint && (land.rejection != null || land.claimed)) return land
+        val regions = worldGuard.status(world, x, z, 0, requireWorldGuard, withFingerprint)
+        return ClaimStatus(
+            rejection = land.rejection ?: regions.rejection,
+            lands = land.lands,
+            worldGuard = regions.worldGuard,
+            fingerprint = land.fingerprint + regions.fingerprint,
+        )
     }
 
     fun rejection(
         chunk: Chunk, playerRadius: Int, claimRadius: Int, requireLands: Boolean = false, requireWorldGuard: Boolean = false,
-        allowContainers: Boolean = false,
+        allowContainers: Boolean = false, actor: UUID? = null, allowedClaims: ClaimStatus? = null,
+        preserved: Set<Int>? = null,
     ): String? {
         if (!Bukkit.isPrimaryThread()) return "off_thread"
         return protectionRead("chunk_unavailable") {
@@ -58,13 +99,17 @@ class ChunkGuards(plugin: JavaPlugin) {
             val x = chunk.x
             val z = chunk.z
             if (world.players.any { player ->
+                    if (actor != null && player.uniqueId == actor) return@any false
                     val location = player.location
                     abs((location.blockX shr 4).toLong() - x) <= playerRadius &&
                         abs((location.blockZ shr 4).toLong() - z) <= playerRadius
                 }
             ) return "player_nearby"
-            claimRejection(world, x, z, claimRadius, requireLands, requireWorldGuard)?.let { return it }
-            if (hasProtectedTiles(chunk, allowContainers)) return "block_entity"
+            readClaims(world, x, z, claimRadius, requireLands, requireWorldGuard, allowedClaims != null)
+                .blockingReason(allowedClaims)?.let { return it }
+            if (allowedClaims != null && preserved != null) {
+                if (preservedTiles(chunk, allowContainers) != preserved) return "changed_during_work"
+            } else if (hasProtectedTiles(chunk, allowContainers)) return "block_entity"
             if (chunk.entities.any(::protectedEntity)) return "protected_entity"
             null
         }
@@ -87,29 +132,42 @@ internal fun hasProtectedTiles(chunk: Chunk, allowContainers: Boolean = false) =
     !naturalSculk(it.type) && !(allowContainers && it is Container && ContainerEdits.isContainer(it.type))
 }
 
-internal interface ClaimGuard {
-    fun rejection(world: World, x: Int, z: Int, radius: Int, required: Boolean): String?
+internal fun tileKey(x: Int, y: Int, z: Int) = (y shl 8) or ((x and 15) shl 4) or (z and 15)
+
+// Force can bypass claim ownership, never copy or discard unsupported block-entity data.
+// In particular, the Lands main block is a bell above a barrel containing land storage.
+internal fun preservedTiles(chunk: Chunk, allowContainers: Boolean): Set<Int> = buildSet {
+    for (state in chunk.getTileEntities(false)) {
+        if (allowContainers && state is Container && ContainerEdits.isContainer(state.type)) continue
+        add(tileKey(state.x, state.y, state.z))
+        if (state.type == Material.BELL) add(tileKey(state.x, state.y - 1, state.z))
+    }
+}
+
+internal fun interface ClaimGuard {
+    fun status(world: World, x: Int, z: Int, radius: Int, required: Boolean, withFingerprint: Boolean): ClaimStatus
 }
 
 private class OptionalClaimGuard(
     private val plugin: Plugin,
     private val name: String,
     private val apiClass: String,
-    private val unavailable: String,
+    unavailable: String,
     private val create: (Plugin) -> ClaimGuard,
-) {
+) : ClaimGuard {
+    private val failure = ClaimStatus(rejection = unavailable)
     private var seen = false
     private var provider: Plugin? = null
     private var guard: ClaimGuard? = null
 
-    fun rejection(world: World, x: Int, z: Int, radius: Int, required: Boolean): String? {
-        return protectionRead(unavailable) {
+    override fun status(world: World, x: Int, z: Int, radius: Int, required: Boolean, withFingerprint: Boolean): ClaimStatus {
+        return protectionRead(failure) {
             val active = plugin.server.pluginManager.getPlugin(name)
             if (active != null) seen = true
             if (active == null || !active.isEnabled) {
                 provider = null
                 guard = null
-                return if (required || seen) unavailable else null
+                return if (required || seen) failure else ClaimStatus()
             }
             if (provider !== active) {
                 provider = active
@@ -117,8 +175,8 @@ private class OptionalClaimGuard(
                 Class.forName(apiClass, false, active.javaClass.classLoader)
                 guard = create(active)
             }
-            val bound = guard ?: return unavailable
-            bound.rejection(world, x, z, radius, required)
+            val bound = guard ?: return failure
+            bound.status(world, x, z, radius, required, withFingerprint)
         }
     }
 }
@@ -149,19 +207,30 @@ internal class LandsClaims(
         return landWorld.getLandByUnloadedChunk(x, z) != null
     }
 
-    override fun rejection(world: World, x: Int, z: Int, radius: Int, required: Boolean): String? {
-        if (!available(required)) return "lands_unavailable"
-        val landWorld = lands.getWorld(world) ?: return if (required) "lands_unavailable" else null
-        if (!readable(world, landWorld)) return "lands_unavailable"
+    override fun status(world: World, x: Int, z: Int, radius: Int, required: Boolean, withFingerprint: Boolean): ClaimStatus {
+        if (!available(required || withFingerprint)) return ClaimStatus(rejection = "lands_unavailable")
+        val landWorld = lands.getWorld(world) ?: return ClaimStatus(rejection = if (required) "lands_unavailable" else null)
+        if (!readable(world, landWorld)) return ClaimStatus(rejection = "lands_unavailable")
+        var claimed = false
+        var digest: MessageDigest? = null
         for (dx in -radius..radius) {
             for (dz in -radius..radius) {
                 val chunkX = x + dx
                 val chunkZ = z + dz
-                if (health?.locked(landWorld, chunkX, chunkZ) == true) return "lands_unavailable"
-                if (landWorld.getLandByUnloadedChunk(chunkX, chunkZ) != null) return "lands_claim"
+                if (health?.locked(landWorld, chunkX, chunkZ) == true) {
+                    return ClaimStatus(rejection = "lands_unavailable", lands = claimed)
+                }
+                if (claimed && !withFingerprint) continue
+                val land = landWorld.getLandByUnloadedChunk(chunkX, chunkZ) ?: continue
+                claimed = true
+                if (withFingerprint) {
+                    val hash = digest ?: MessageDigest.getInstance("SHA-256").also { digest = it }
+                    val id = checkNotNull(land.ulid)
+                    hash.update("$chunkX $chunkZ $id ${land.ownerUID}\n".encodeToByteArray())
+                }
             }
         }
-        return null
+        return ClaimStatus(lands = claimed, fingerprint = digest?.fingerprint().orEmpty())
     }
 
     // Lands 8.9.6 calls onLoad once the singleton exists. The normal block listeners
@@ -206,9 +275,9 @@ private class Lands896Health(private val provider: Plugin) : LandsClaimHealth {
 }
 
 private class WorldGuardClaims : ClaimGuard {
-    override fun rejection(world: World, x: Int, z: Int, radius: Int, required: Boolean): String? {
+    override fun status(world: World, x: Int, z: Int, radius: Int, required: Boolean, withFingerprint: Boolean): ClaimStatus {
         val regions = WorldGuard.getInstance().platform.regionContainer.get(BukkitAdapter.adapt(world))
-            ?: return "worldguard_unavailable"
+            ?: return ClaimStatus(rejection = "worldguard_unavailable")
         val minX = x shl 4
         val minZ = z shl 4
         val volume = ProtectedCuboidRegion(
@@ -216,9 +285,20 @@ private class WorldGuardClaims : ClaimGuard {
             BlockVector3.at(minX, world.minHeight, minZ),
             BlockVector3.at(minX + 15, world.maxHeight - 1, minZ + 15),
         )
-        return if (regions.getApplicableRegions(volume, RegionQuery.QueryOption.NONE).size() > 0) "worldguard_region" else null
+        val overlaps = regions.getApplicableRegions(volume, RegionQuery.QueryOption.NONE)
+        if (overlaps.size() == 0) return ClaimStatus()
+        if (!withFingerprint) return ClaimStatus(worldGuard = true)
+
+        val digest = MessageDigest.getInstance("SHA-256")
+        for (region in overlaps.regions.sortedBy { it.id }) {
+            digest.update("${region.id} ${region.minimumPoint} ${region.maximumPoint}\n".encodeToByteArray())
+            for (point in region.points) digest.update("$point\n".encodeToByteArray())
+        }
+        return ClaimStatus(worldGuard = true, fingerprint = digest.fingerprint())
     }
 }
+
+private fun MessageDigest.fingerprint(): String = HexFormat.of().formatHex(digest())
 
 internal inline fun <T> protectionRead(unavailable: T, read: () -> T): T = try {
     read()

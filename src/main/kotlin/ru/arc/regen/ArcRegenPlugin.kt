@@ -1,5 +1,7 @@
 package ru.arc.regen
 
+import net.kyori.adventure.text.event.ClickEvent
+import net.kyori.adventure.text.format.NamedTextColor
 import org.bukkit.Bukkit
 import org.bukkit.command.CommandSender
 import org.bukkit.command.ConsoleCommandSender
@@ -60,9 +62,19 @@ class ArcRegenPlugin : JavaPlugin() {
                 RuntimeHealthContribution(state = if (state.ready) RuntimeHealthState.UP else RuntimeHealthState.STARTING)
             }
             lifecycle.reportHealthEvery(1200L)
-            checkNotNull(getCommand("arcregen")).setExecutor { sender, _, _, args ->
+            val command = checkNotNull(getCommand("arcregen"))
+            command.setTabCompleter { sender, _, _, args ->
+                if (sender is Player && (settings.consoleOnly || !sender.mayRestore(false))) emptyList()
+                else suggestions(args, sender !is Player || sender.mayRestore(true))
+            }
+            command.setExecutor { sender, _, _, args ->
                 fun reply(message: String) {
-                    sender.sendMessage(messages.render("result", null, mapOf("detail" to messages.literal(message))))
+                    val rendered = messages.render("result", null, mapOf("detail" to messages.literal(message)))
+                    if (sender is Player && CONFIRM_COMMAND.matches(message)) {
+                        sender.sendMessage(rendered.clickEvent(ClickEvent.suggestCommand(message)))
+                    } else if (sender is Player && message.startsWith("Опасно!")) {
+                        sender.sendMessage(net.kyori.adventure.text.Component.text(message, NamedTextColor.RED))
+                    } else sender.sendMessage(rendered)
                 }
                 try {
                     check(state.ready && activity === state) { "Дождитесь загрузки ArcRegen" }
@@ -80,25 +92,33 @@ class ArcRegenPlugin : JavaPlugin() {
     }
 
     private fun handle(
-        sender: CommandSender, args: Array<out String>, settings: RegenSettings, state: RegenActivity, reply: (String) -> Unit,
+        sender: CommandSender, input: Array<out String>, settings: RegenSettings, state: RegenActivity, reply: (String) -> Unit,
     ) {
+        val command = RegenCommand.parse(input)
+        val args = command.args
         val owner = when (sender) {
             is ConsoleCommandSender -> "console"
             is RemoteConsoleCommandSender -> "remote-console"
             is Player -> {
                 check(!settings.consoleOnly) { "На этом сервере команды доступны только из консоли" }
+                check(sender.mayRestore(command.force)) { if (command.force) "Нужно право $FORCE" else "Нужно право $ADMIN" }
                 sender.uniqueId.toString()
             }
             else -> error("Команда доступна из консоли или от игрока")
         }
         fun world(name: String) = checkNotNull(findWorld(name)) { "Мир $name не загружен или имя неоднозначно" }
-        fun target() = world(args[1]).also {
+        fun target(value: org.bukkit.World = world(args[1])) = value.also {
             check(!settings.boundOnly || settings.rule(it) != null) { "Мир ${it.name} отсутствует в списке разрешённых" }
         }
         fun coordinate(index: Int) = args[index].toIntOrNull() ?: error("Нужна целая координата, получено ${args[index]}")
         val engine = state.engine
-        when (val action = args.firstOrNull()?.lowercase() ?: "status") {
+        when (val action = command.action) {
             "status" -> {
+                if (sender is Player) {
+                    reply(engine.status(owner))
+                    engine.prompt(owner, reply)
+                    return
+                }
                 val rules = settings.rules.count { it.inactivity > 0 || it.unclaim > 0 }
                 val manual = if (settings.boundOnly) settings.rules.joinToString { it.target } else "доступные миры"
                 val timers = settings.rules.filter { it.inactivity > 0 }.joinToString { rule ->
@@ -106,6 +126,7 @@ class ArcRegenPlugin : JavaPlugin() {
                 }
                 val detail = if (timers.isEmpty()) "" else "Защита после действия — $timers. "
                 reply("Ручной режим — $manual, автоматических правил=$rules, в журнале=${state.tracked}. " + detail + engine.status(owner))
+                engine.prompt(owner, reply)
             }
             "prepare" -> {
                 require(args.size == 3) { "/arcregen prepare <мир> <новый_эталон>" }
@@ -116,26 +137,44 @@ class ArcRegenPlugin : JavaPlugin() {
                 require(rule == null || rule.reference.substringAfter(':') == args[2]) { "В конфигурации указан другой эталон" }
                 state.prepare(target, args[2], reply)
             }
-            "preview", "area", "region" -> {
-                val end = if (action == "area") 6 else 4
+            "preview", "area", "region", "radius" -> {
+                val radius = action == "radius"
+                val here = radius && args.size == 2
+                val end = when {
+                    here -> 2
+                    radius -> 5
+                    action == "area" -> 6
+                    else -> 4
+                }
                 require(args.size in end..end + 1) { syntax(action) }
-                val target = target()
-                val rule = settings.rule(target)
+                val location = if (here) {
+                    require(sender is Player) { syntax("radius") }
+                    sender.location
+                } else null
+                val selected = if (location != null) target(location.world) else target()
+                val rule = settings.rule(selected)
                 val name = args.getOrNull(end) ?: rule?.reference ?: error("Укажите отдельный мир-эталон")
                 val reference = world(name)
                 require(rule == null || reference.matchesWorld(rule.reference)) { "У мира уже указан другой эталон" }
                 val area = when (action) {
                     "area" -> RegenArea.area(coordinate(2), coordinate(3), coordinate(4), coordinate(5))
                     "region" -> RegenArea.region(coordinate(2), coordinate(3))
+                    "radius" -> if (location != null) RegenArea.radius(location.blockX, location.blockZ, coordinate(1))
+                        else RegenArea.radius(coordinate(2), coordinate(3), coordinate(4))
                     else -> RegenArea.chunk(coordinate(2), coordinate(3))
                 }
-                engine.preview(Selection(target.uid, reference.uid, area), owner, reply)
+                val selection = Selection(selected.uid, reference.uid, area, command.force, radius)
+                if (command.now) engine.immediate(selection, owner, reply)
+                else engine.preview(selection, owner, reply)
             }
             "apply" -> {
-                require(args.size == 2) { "/arcregen apply <код проверки>" }
-                engine.apply(owner, args[1], reply)
+                require(args.size == 2) { "/arcregen apply <код> [--force]" }
+                engine.apply(owner, args[1], command.force, reply)
             }
-            "cancel" -> reply(engine.cancel(owner))
+            "cancel" -> {
+                require(args.size == 1) { "/arcregen cancel" }
+                reply(engine.cancel(owner))
+            }
             "check" -> {
                 require(args.size == 4) { "/arcregen check <мир> <блок_X> <блок_Z>" }
                 val target = target()
@@ -145,16 +184,31 @@ class ArcRegenPlugin : JavaPlugin() {
                 reply(engine.checkClaims(target, selection.chunk(target.uid, 0)))
             }
             else -> {
-                listOf("preview", "area", "region").forEach { reply(syntax(it)) }
-                reply("Сначала проверка. Затем /arcregen apply <код> или /arcregen cancel. Ход работы — /arcregen status")
-                reply("Проверить приват и срок защиты без загрузки чанка — /arcregen check <мир> <блок_X> <блок_Z>")
+                if (sender is Player) {
+                    reply("/arcregen r 2 — квадрат 5×5 чанков")
+                    reply("--now сразу применит обычные правила")
+                    reply("Перед записью отлетите в безопасное место")
+                } else reply(syntax("radius"))
+                if (sender is Player) {
+                    reply("/arcregen preview <мир> <чанк X> <чанк Z>")
+                    reply("/arcregen area <мир> <X1> <Z1> <X2> <Z2>")
+                    reply("/arcregen region <мир> <регион X> <регион Z>")
+                } else listOf("preview", "area", "region").forEach { reply(syntax(it)) }
+                if (sender !is Player || sender.mayRestore(true)) {
+                    reply("--force обходит срок и приваты")
+                    reply("/arcregen apply <код> --force")
+                }
+                reply("/arcregen apply <код> — применить план")
+                reply("/arcregen status или /arcregen cancel")
+                reply("/arcregen check <мир> <X> <Z> — по блоку")
             }
         }
     }
 
     private fun syntax(action: String) = when (action) {
-        "area" -> "/arcregen area <мир> <блок_X1> <блок_Z1> <блок_X2> <блок_Z2> [эталон]"
+        "area" -> "/arcregen area <мир> <X1> <Z1> <X2> <Z2> [эталон]"
         "region" -> "/arcregen region <мир> <регион_X> <регион_Z> [эталон]"
+        "radius" -> "/arcregen radius <мир> <блок_X> <блок_Z> <радиус> [эталон]"
         else -> "/arcregen preview <мир> <чанк_X> <чанк_Z> [эталон]"
     }
 

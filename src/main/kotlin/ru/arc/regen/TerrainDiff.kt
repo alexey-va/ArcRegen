@@ -16,6 +16,7 @@ data class TerrainDiff(
     val containers: List<Change<BlockData>> = emptyList(),
     val batchEnds: Set<Int> = emptySet(),
     val kept: Int = 0,
+    val protectedTiles: Int = 0,
 ) {
     val containerStart get() = blocks.size + biomes.size
     val size get() = containerStart + containers.size
@@ -36,15 +37,21 @@ data class TerrainDiff(
         fun compare(
             before: ChunkSnapshot, source: ChunkSnapshot, bottom: Int, top: Int,
             settings: RegenSettings, clip: Clip = Clip(), expireContainers: Boolean = false,
+            preserved: Set<Int> = emptySet(),
         ): TerrainDiff {
             require(before.x == source.x && before.z == source.z && bottom < top && bottom % 4 == 0 && top % 4 == 0)
             val blocks = mutableListOf<Change<BlockData>>()
             val biomes = mutableListOf<Change<Biome>>()
             val containers = mutableListOf<Change<BlockData>>()
+            var skipped = 0
+            // The low two bits of each coordinate select a block in its 4x4x4 biome cell.
+            val fixedCells = preserved.mapTo(mutableSetOf()) { it and 0x333.inv() }
             for (y in bottom until top) for (x in clip.x1..clip.x2) for (z in clip.z1..clip.z2) {
                 val a = before.getBlockData(x, y, z)
                 val b = source.getBlockData(x, y, z)
-                if (a != b) {
+                if (a != b && preserved.isNotEmpty() && tileKey(x, y, z) in preserved) {
+                    skipped++
+                } else if (a != b) {
                     check(!naturalSculk(a.material) && !naturalSculk(b.material)) { "block_entity" }
                     check(blocks.size + containers.size < settings.maxBlocks) { "block_change_limit" }
                     val change = Change(x, y, z, a, b)
@@ -52,7 +59,7 @@ data class TerrainDiff(
                         containers.add(change)
                     } else blocks.add(change)
                 }
-                if ((x or y or z) and 3 == 0 && clip.containsCell(x, z)) {
+                if ((x or y or z) and 3 == 0 && clip.containsCell(x, z) && tileKey(x, y, z) !in fixedCells) {
                     val old = before.getBiome(x, y, z)
                     val fresh = source.getBiome(x, y, z)
                     if (old.key != fresh.key) {
@@ -61,15 +68,15 @@ data class TerrainDiff(
                     }
                 }
             }
-            if (containers.isEmpty()) return TerrainDiff(blocks, biomes)
-            return planContainers(blocks, biomes, containers, clip)
+            if (containers.isEmpty()) return TerrainDiff(blocks, biomes, protectedTiles = skipped)
+            return planContainers(blocks, biomes, containers, clip, preserved).copy(protectedTiles = skipped)
         }
 
         // Both existing and future double chests must stay together. A pair straddling a
         // selection (or a chunk) is left alone, without vetoing the rest of the terrain.
         internal fun planContainers(
             blocks: List<Change<BlockData>>, biomes: List<Change<Biome>>,
-            tiles: List<Change<BlockData>>, clip: Clip,
+            tiles: List<Change<BlockData>>, clip: Clip, preserved: Set<Int> = emptySet(),
         ): TerrainDiff {
             val remaining = tiles.associateByTo(linkedMapOf()) { Triple(it.x, it.y, it.z) }
             val ordered = mutableListOf<Change<BlockData>>()
@@ -83,7 +90,7 @@ data class TerrainDiff(
                     val tile = group[index++]
                     for (data in listOf(tile.before, tile.after)) {
                         val (x, z) = ContainerEdits.partner(tile.x, tile.z, data) ?: continue
-                        if (x !in clip.x1..clip.x2 || z !in clip.z1..clip.z2) crosses = true
+                        if (x !in clip.x1..clip.x2 || z !in clip.z1..clip.z2 || tileKey(x, tile.y, z) in preserved) crosses = true
                         remaining.remove(Triple(x, tile.y, z))?.let(group::add)
                     }
                 }

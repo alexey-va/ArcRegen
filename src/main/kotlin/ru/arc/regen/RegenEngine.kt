@@ -7,6 +7,7 @@ import org.bukkit.Location
 import org.bukkit.World
 import org.bukkit.block.Container
 import org.bukkit.plugin.java.JavaPlugin
+import org.bukkit.util.BoundingBox
 import ru.arc.core.BoundedAsyncExecutor
 import ru.arc.core.BudgetedTaskQueue
 import ru.arc.core.LifecycleTaskScope
@@ -16,8 +17,13 @@ import ru.arc.paper.chunk.PaperChunkTicketLease
 import ru.arc.paper.chunk.PaperChunkTicketRegistry
 import java.security.MessageDigest
 import java.util.HexFormat
+import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.logging.Level
+
+/** Protect the issuing player's body and the surface supporting their feet. */
+internal fun BoundingBox.touchesBlock(x: Int, y: Int, z: Int): Boolean =
+    minX < x + 1 && maxX > x && minZ < z + 1 && maxZ > z && minY - 0.01 < y + 1 && maxY > y
 
 /** A batch owns one active chunk, including during cancellation and compensation. */
 internal class RegenEngine(
@@ -34,14 +40,14 @@ internal class RegenEngine(
     private val worker = BoundedAsyncExecutor("arcregen-compare", capacity = 1)
     private val queue = BudgetedTaskQueue(scope, maximumSteps = 256, maximumNanos = settings.tickNanos, maximumPending = 1)
     private var active: Batch? = null
-    private var pending: Preview? = null
+    private val pending = Confirmations()
     private var closed = false
     val busy get() = active != null
-    val manualPending get() = pending?.let { it.valid(it.owner, it.token) } == true
+    val manualPending get() = pending.pending
     private var last = "—"
 
     fun changed(id: ChunkId) {
-        pending?.touch(id)
+        pending.touch(id)
         active?.let { batch ->
             if (batch.selection.contains(id)) {
                 val target = id.copy(world = batch.selection.target)
@@ -53,24 +59,38 @@ internal class RegenEngine(
 
     fun status(owner: String): String {
         active?.let { return it.summary(if (it.cancelled) "Остановка" else it.mode) }
-        val proof = pending?.takeIf { it.valid(owner, it.token) }
-        return "Последнее задание — $last" + (proof?.let { ". /arcregen apply ${it.token}" } ?: "")
+        return pending.get(owner)?.let { "Ваша проверка — ${it.overview}" } ?: "Последнее задание — $last"
+    }
+
+    fun prompt(owner: String, reply: (String) -> Unit) {
+        if (busy) return
+        val plan = pending.get(owner) ?: return
+        if (plan.selection.force) {
+            reply("Опасно! Обход срока и приватов")
+            reply("Чанков в привате или буфере — ${plan.claims.values.count { it.claimed }}")
+            reply("Постройки и вещи могут исчезнуть")
+        }
+        if (owner != "console" && owner != "remote-console") reply("Нажмите на команду и подтвердите в чате")
+        reply(plan.confirm)
     }
 
     fun preview(selection: Selection, owner: String, reply: (String) -> Unit) =
         start(Batch(selection, owner, null, reply))
 
-    fun apply(owner: String, token: String, reply: (String) -> Unit) {
-        val proof = checkNotNull(pending?.takeIf { it.valid(owner, token) }) { "Нужен действующий код вашей проверки" }
+    fun immediate(selection: Selection, owner: String, reply: (String) -> Unit) {
+        require(selection.radius && !selection.force) { "--now нельзя сочетать с обходом защиты" }
+        start(Batch(selection, owner, null, reply, immediate = true))
+    }
+
+    fun apply(owner: String, token: String, force: Boolean, reply: (String) -> Unit) {
+        val proof = pending.requirePlan(owner, token, force)
         start(Batch(proof.selection, owner, proof, reply))
     }
 
     fun cancel(owner: String): String {
         val batch = active
-        if (batch == null) {
-            check(pending?.owner == owner || owner == "console") { "Нет вашей проверки" }
-            checkNotNull(pending) { "Нет активного задания" }
-            pending = null
+        if (batch == null || batch.owner != owner && owner != "console") {
+            check(pending.drop(owner)) { "Нет вашей проверки" }
             return "Подтверждение отменено"
         }
         check(batch.owner == owner || owner == "console") { "Задание другого отправителя" }
@@ -80,14 +100,20 @@ internal class RegenEngine(
     }
 
     fun automatic(selection: Selection) {
-        start(Batch(selection, null, null) { plugin.logger.info(it) })
+        check(!selection.force && !selection.radius) { "Invalid automatic selection" }
+        start(Batch(selection, null, null, { plugin.logger.info(it) }))
     }
 
     private fun start(batch: Batch) {
         check(!closed && !busy) { "Выполняется другое задание. /arcregen status" }
-        if (batch.owner != null) pending = null
+        batch.checkAuthority()
+        if (batch.owner != null) pending.drop(batch.owner)
+        if (batch.selection.force && !batch.previewOnly) {
+            plugin.logger.info("Force confirmed by ${batch.owner} for ${batch.target.name} ${batch.selection.area.label}, chunks=${batch.total}")
+        }
         active = batch
-        if (batch.total > 1) batch.reply(batch.summary(batch.mode) + ". /arcregen status, /arcregen cancel")
+        if (batch.total > 1) batch.reply(if (batch.actor == null) batch.summary(batch.mode) + ". /arcregen status, /arcregen cancel"
+            else "${batch.mode} — чанков ${batch.total}")
         batch.next()
     }
 
@@ -109,14 +135,28 @@ internal class RegenEngine(
 
     private inner class Batch(
         val selection: Selection, val owner: String?, val proof: Preview?, val reply: (String) -> Unit,
+        immediate: Boolean = false,
     ) {
-        val previewOnly = owner != null && proof == null
+        val actor = when (owner) {
+            null, "console", "remote-console" -> null
+            else -> UUID.fromString(owner)
+        }
+        val ignoredPlayer = actor?.takeIf { selection.force || selection.radius }
+        val previewOnly = owner != null && proof == null && !immediate
+        fun checkAuthority() {
+            if (actor == null) return
+            val player = Bukkit.getPlayer(actor)
+            check(player != null && player.isOnline && player.mayRestore(selection.force)) {
+                "Администратор вышел или потерял доступ"
+            }
+        }
         val mode = if (previewOnly) "Проверка" else "Восстановление"
         val target = checkNotNull(Bukkit.getWorld(selection.target)) { "Целевой мир не загружен" }
         val source = checkNotNull(Bukkit.getWorld(selection.source)) { "Эталон не загружен" }
         private val keys = proof?.approved?.keys?.toList()
         val total = keys?.size ?: selection.area.count
         private val approved = linkedMapOf<ChunkId, String>()
+        private val claims = linkedMapOf<ChunkId, ClaimStatus>()
         val touched = mutableSetOf<ChunkId>()
         private val skips = linkedMapOf<String, Int>()
         var current: Job? = null
@@ -127,13 +167,16 @@ internal class RegenEngine(
         private var biomes = 0
         private var containers = 0
         private var kept = 0
+        private var protectedTiles = 0
 
         fun summary(state: String): String {
             val reasons = if (skips.isEmpty()) "" else skips.entries.joinToString(", ", " (", ")") { "${it.key}=${it.value}" }
             val preserved = if (kept == 0) "" else ", оставлено частей контейнеров=$kept"
-            return "$state ${target.name} ${selection.area.label}, проверено=$done/$total, " +
+            val fixed = if (protectedTiles == 0) "" else ", сохранено служебных блоков=$protectedTiles"
+            val forced = if (selection.force) " --force" else ""
+            return "$state$forced ${target.name} ${selection.area.label}, проверено=$done/$total, " +
                 "чанков с изменениями=$affected, блоков=$blocks, " +
-                "заменяемых контейнеров=$containers$preserved, ячеек биомов=$biomes, пропущено=${skips.values.sum()}$reasons"
+                "заменяемых контейнеров=$containers$preserved$fixed, ячеек биомов=$biomes, пропущено=${skips.values.sum()}$reasons"
         }
 
         fun next() {
@@ -163,13 +206,21 @@ internal class RegenEngine(
                     diff == null -> return@run finish("Нет результата сравнения")
                     else -> {
                         if (!previewOnly) {
-                            if (id !in touched && selection.area.clip(id) == Clip()) restored(id)
-                            pending?.touch(id)
+                            if (!selection.force && id !in touched && selection.area.clip(id) == Clip()) restored(id)
+                            pending.touch(id)
                         }
                         kept += diff.kept
-                        if (diff.size == 0) skip(if (diff.kept > 0) "container_boundary" else "unchanged")
+                        protectedTiles += diff.protectedTiles
+                        if (diff.size == 0) skip(when {
+                            diff.protectedTiles > 0 -> "block_entity"
+                            diff.kept > 0 -> "container_boundary"
+                            else -> "unchanged"
+                        })
                         else {
-                            if (previewOnly) approved[id] = checkNotNull(job.digest)
+                            if (previewOnly) {
+                                approved[id] = checkNotNull(job.digest)
+                                if (selection.force) claims[id] = checkNotNull(job.allowedClaims)
+                            }
                             affected++
                             blocks += diff.blocks.size + diff.containers.size
                             biomes += diff.biomes.size
@@ -194,18 +245,30 @@ internal class RegenEngine(
             if (owner == null && affected == 0 && failure == null && !cancelled) return
             last = summary(state)
             if (failure != null && owner != null) plugin.logger.warning(last)
+            if (selection.force && !previewOnly) plugin.logger.info(last)
+            if (actor == null || failure != null) reply(last)
+            else {
+                reply("$state — ${target.name} ($done/$total)")
+                reply(selection.area.label)
+                reply("Чанков — $affected, блоков — $blocks")
+                reply("Контейнеров — $containers, биомов — $biomes")
+                if (kept > 0) reply("Сохранено частей контейнеров — $kept")
+                if (protectedTiles > 0) reply("Сохранено служебных блоков — $protectedTiles")
+                skips.forEach { (code, count) -> reply("${reasonLabel(code)} — $count") }
+            }
             if (previewOnly && failure == null && !cancelled && approved.isNotEmpty()) {
-                val next = Preview(selection, approved, checkNotNull(owner))
+                val next = Preview(selection, approved, checkNotNull(owner), claims = claims, overview = last)
                 touched.forEach(next::touch)
-                pending = next
-                reply("$last. Подтвердить за ${next.minutes} мин — /arcregen apply ${next.token}")
-            } else reply(last)
+                pending.save(next)
+                reply("Подтвердите за ${next.minutes} мин")
+                prompt(owner, reply)
+            }
         }
     }
 
     fun closeAsync(): CompletableFuture<Unit> {
         closed = true
-        pending = null
+        pending.clear()
         active?.current?.let {
             if (it.written > it.reverted) plugin.logger.warning("Server stopping during restore of ${it.id}, pending changes=${it.written - it.reverted}")
         }
@@ -220,7 +283,10 @@ internal class RegenEngine(
         private val source = batch.source
         private val clip = batch.selection.area.clip(id)
         private val policy = settings.rule(target)
+        var allowedClaims: ClaimStatus? = null
+            private set
         private val expireContainers = policy?.expireContainers == true && policy.inactivity > 0
+        private var preserved: Set<Int>? = null
         private val originals = mutableMapOf<Int, Container>()
         private val inventories = linkedMapOf<Int, ByteArray>()
         var containers = 0
@@ -241,6 +307,11 @@ internal class RegenEngine(
         private var comparing: CompletableFuture<Pair<TerrainDiff, String>>? = null
         private var verified = 0
         private var checkedTick: Int? = null
+        private var actorBounds: BoundingBox? = null
+
+        private fun refreshActorBounds() {
+            actorBounds = batch.ignoredPlayer?.let { Bukkit.getPlayer(it) }?.takeIf { it.world === target }?.boundingBox
+        }
 
         fun interrupt() {
             interrupted = true
@@ -279,8 +350,10 @@ internal class RegenEngine(
         private fun undoStep(): Boolean {
             val chunk = checkNotNull(destination)
             if (checkedTick != Bukkit.getCurrentTick()) {
+                refreshActorBounds()
                 if (Bukkit.getWorld(id.world) !== target || !providersReady() ||
-                    guards.rejection(chunk, 0, settings.claimRadius, settings.requireLands, settings.requireWorldGuard, expireContainers) != null) return true
+                    guards.rejection(chunk, 0, settings.claimRadius, settings.requireLands, settings.requireWorldGuard,
+                        expireContainers, batch.ignoredPlayer, allowedClaims, preserved) != null) return true
                 checkedTick = Bukkit.getCurrentTick()
             }
             val diff = checkNotNull(result)
@@ -310,6 +383,7 @@ internal class RegenEngine(
                     requestTarget()
                 }
                 destination = loaded(target) ?: return false
+                if (batch.selection.force) preserved = preservedTiles(checkNotNull(destination), expireContainers)
                 checkTarget()
                 snapshot = checkNotNull(destination).getChunkSnapshot(false, true, false)
                 loading = source.getChunkAtAsync(id.x, id.z, true)
@@ -319,7 +393,12 @@ internal class RegenEngine(
                 reference = loaded(source) ?: return false
                 loading = null
                 check(source.players.isEmpty()) { "В эталоне есть игроки" }
-                check(!hasProtectedTiles(checkNotNull(reference), expireContainers)) { "reference_block_entity" }
+                val ref = checkNotNull(reference)
+                val fixed = if (batch.selection.force) checkNotNull(preserved) + preservedTiles(ref, expireContainers)
+                else {
+                    check(!hasProtectedTiles(ref, expireContainers)) { "reference_block_entity" }
+                    emptySet()
+                }
                 val a = checkNotNull(snapshot)
                 snapshot = null
                 val b = checkNotNull(reference).getChunkSnapshot(false, true, false)
@@ -328,7 +407,7 @@ internal class RegenEngine(
                 val window = clip
                 val includeContainers = expireContainers
                 comparing = worker.submit {
-                    val diff = TerrainDiff.compare(a, b, bottom, top, settings, window, includeContainers)
+                    val diff = TerrainDiff.compare(a, b, bottom, top, settings, window, includeContainers, fixed)
                     diff to diff.digest()
                 }
                 return false
@@ -386,9 +465,18 @@ internal class RegenEngine(
         private fun requestTarget() {
             checkBorders()
             check(providersReady()) { "block_protection_unavailable" }
-            guards.claimRejection(target, id.x, id.z, settings.claimRadius, settings.requireLands, settings.requireWorldGuard)
-                ?.let { error(it) }
-            checkInactivity()
+            batch.checkAuthority()
+            if (batch.selection.force) {
+                val current = guards.claimStatus(target, id.x, id.z, settings.claimRadius, settings.requireLands, settings.requireWorldGuard)
+                current.rejection?.let { error(it) }
+                if (batch.proof != null) check(batch.proof.claims[id] == current) { "claims_changed" }
+                check(allowedClaims == null || allowedClaims == current) { "claims_changed" }
+                allowedClaims = current
+            } else {
+                guards.claimRejection(target, id.x, id.z, settings.claimRadius, settings.requireLands, settings.requireWorldGuard)
+                    ?.let { error(it) }
+                checkInactivity()
+            }
             if (batch.owner == null) check(target.isChunkLoaded(id.x, id.z)) { "chunk_unavailable" }
             loading = target.getChunkAtAsync(id.x, id.z, false)
         }
@@ -438,12 +526,14 @@ internal class RegenEngine(
         }
 
         private fun checkTarget() {
+            batch.checkAuthority()
+            refreshActorBounds()
             checkBorders()
             check(source.players.isEmpty()) { "В эталоне есть игроки" }
             check(providersReady()) { "block_protection_unavailable" }
             guards.rejection(checkNotNull(destination), settings.playerRadius, settings.claimRadius, settings.requireLands,
-                settings.requireWorldGuard, expireContainers)?.let { error(it) }
-            checkInactivity()
+                settings.requireWorldGuard, expireContainers, batch.ignoredPlayer, allowedClaims, preserved)?.let { error(it) }
+            if (!batch.selection.force) checkInactivity()
         }
 
         private fun process(chunk: Chunk, diff: TerrainDiff, index: Int, write: Boolean, undo: Boolean = false) {
@@ -451,6 +541,7 @@ internal class RegenEngine(
                 val tile = index >= diff.containerStart
                 val change = (if (tile) diff.containers[index - diff.containerStart] else diff.blocks[index]).direction(undo)
                 val block = chunk.getBlock(change.x, change.y, change.z)
+                check(actorBounds?.touchesBlock(block.x, block.y, block.z) != true) { "actor_position" }
                 check(block.blockData == change.before) { "changed_during_work" }
                 check(!guards.isProtected(target, block.x, block.y, block.z)) { "protected_block" }
                 if (!tile) {
@@ -491,10 +582,31 @@ internal class RegenEngine(
     }
 
     private companion object {
+        fun reasonLabel(code: String) = when (code) {
+            "lands_claim", "worldguard_region" -> "Приват или его буфер"
+            "history_warmup" -> "Ещё нет полной истории"
+            "recent_activity" -> "Действует защита по времени"
+            "claims_changed" -> "Приваты изменились"
+            "activity", "changed_after_preview", "changed_during_work" -> "Изменилось после проверки"
+            "player_nearby" -> "Рядом игрок"
+            "actor_position" -> "Отойдите от изменяемого блока"
+            "unchanged" -> "Совпадает с эталоном"
+            "not_generated" -> "Чанк ещё не создан"
+            "protected_entity" -> "Защищённые сущности"
+            "protected_block", "protected_biome" -> "Защита блоков"
+            "block_entity", "reference_block_entity" -> "Блоки с данными"
+            "container_boundary" -> "Сундук на границе"
+            "container_viewed" -> "Открытый контейнер"
+            "container_unavailable" -> "Недоступный контейнер"
+            "outside_border" -> "За границей мира"
+            "block_change_limit", "biome_change_limit" -> "Превышен лимит изменений"
+            else -> "Чанк недоступен"
+        }
+
         val SKIPS = setOf(
             "lands_claim", "worldguard_region", "block_entity", "reference_block_entity",
-            "protected_entity", "protected_block", "protected_biome", "player_nearby",
-            "activity", "recent_activity", "history_warmup", "container_boundary", "container_viewed",
+            "protected_entity", "protected_block", "protected_biome", "player_nearby", "actor_position",
+            "activity", "claims_changed", "recent_activity", "history_warmup", "container_boundary", "container_viewed",
             "container_unavailable", "changed_after_preview", "changed_during_work", "outside_border",
             "not_generated", "chunk_unavailable", "reference_unavailable", "block_change_limit", "biome_change_limit",
         )

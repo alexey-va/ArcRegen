@@ -6,6 +6,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import me.angeschossen.lands.api.LandsIntegration
+import me.angeschossen.lands.api.applicationframework.util.ULID
 import me.angeschossen.lands.api.land.Land
 import me.angeschossen.lands.api.land.LandWorld
 import org.bukkit.Chunk
@@ -54,11 +55,42 @@ class ChunkGuardsTest : FunSpec({
             guards.claimRejection(world, -1, 0, 0, requireWorldGuard = true) shouldBe "worldguard_unavailable"
             guards.rejection(chunk, 0, 0, requireLands = true) shouldBe "lands_unavailable"
             guards.rejection(chunk, 0, 0, requireWorldGuard = true) shouldBe "worldguard_unavailable"
+            guards.claimStatus(world, -1, 0, 0, true, false).rejection shouldBe "lands_unavailable"
+            guards.rejection(chunk, 0, 0, requireWorldGuard = true, allowedClaims = ClaimStatus()) shouldBe "worldguard_unavailable"
             verify(exactly = 0) {
                 world.getChunkAt(-1, 0)
                 chunk.entities
                 chunk.getTileEntities(false)
             }
+        }
+    }
+
+    test("force applies only to the same snapshot of both claim providers") {
+        guardScenario { _, chunk, world, _ ->
+            var land = ClaimStatus(lands = true, fingerprint = "land-before")
+            var region = ClaimStatus(worldGuard = true, fingerprint = "region-before")
+            val guards = ChunkGuards(
+                ClaimGuard { _, _, _, _, _, withFingerprint -> if (withFingerprint) land else land.copy(fingerprint = "") },
+                ClaimGuard { _, _, _, _, _, withFingerprint -> if (withFingerprint) region else region.copy(fingerprint = "") },
+            )
+            val proof = guards.claimStatus(world, -1, 0, 2, true, true)
+            proof.rejection shouldBe null
+            proof.lands shouldBe true
+            proof.worldGuard shouldBe true
+            proof.claimed shouldBe true
+            guards.claimRejection(world, -1, 0, 2, true, true) shouldBe "lands_claim"
+            guards.rejection(chunk, 0, 2, allowedClaims = proof) shouldBe null
+
+            land = land.copy(fingerprint = "new-position")
+            guards.rejection(chunk, 0, 2, allowedClaims = proof) shouldBe "claims_changed"
+            land = land.copy(fingerprint = "land-before")
+            region = region.copy(fingerprint = "region-replaced")
+            guards.rejection(chunk, 0, 2, allowedClaims = proof) shouldBe "claims_changed"
+            region = ClaimStatus()
+            guards.rejection(chunk, 0, 2, allowedClaims = proof) shouldBe "claims_changed"
+            region = ClaimStatus(rejection = "worldguard_unavailable")
+            guards.claimStatus(world, -1, 0, 2, true, true).rejection shouldBe "worldguard_unavailable"
+            guards.rejection(chunk, 0, 2, allowedClaims = proof) shouldBe "worldguard_unavailable"
         }
     }
 
@@ -81,35 +113,84 @@ class ChunkGuardsTest : FunSpec({
             val hooks = TestLandsBlockHooks()
             val x = -17
             val z = 23
+            fun normal(radius: Int = 0, required: Boolean = true) =
+                lands.status(target, x, z, radius, required, withFingerprint = false).blockingReason()
 
-            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
+            normal() shouldBe "lands_unavailable"
             markLoaded.run()
-            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
+            normal() shouldBe "lands_unavailable"
             paper.server.pluginManager.registerEvents(hooks, provider)
             every { integration.getWorld(target) } returns null
-            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
-            lands.rejection(target, x, z, 0, false) shouldBe null
+            normal() shouldBe "lands_unavailable"
+            normal(required = false) shouldBe null
 
             every { integration.getWorld(target) } returns landWorld
-            lands.rejection(target, x, z, 0, true) shouldBe null
+            normal() shouldBe null
             every { landWorld.world } returns mockk<World>()
-            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
+            normal() shouldBe "lands_unavailable"
             every { landWorld.world } returns target
             every { health.readable(landWorld) } returns false
-            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
+            normal() shouldBe "lands_unavailable"
             every { health.readable(landWorld) } returns true
             every { health.locked(landWorld, x, z) } returns true
-            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
+            normal() shouldBe "lands_unavailable"
             lands.isClaimed(target, x, z) shouldBe null
             every { health.locked(landWorld, x, z) } returns false
 
             every { landWorld.getLandByUnloadedChunk(x + 1, z - 1) } returns mockk<Land>()
-            lands.rejection(target, x, z, 0, true) shouldBe null
-            lands.rejection(target, x, z, 1, true) shouldBe "lands_claim"
+            normal() shouldBe null
+            normal(radius = 1) shouldBe "lands_claim"
             every { landWorld.getLandByUnloadedChunk(x, z) } returns mockk<Land>()
-            lands.rejection(target, x, z, 0, true) shouldBe "lands_claim"
+            normal() shouldBe "lands_claim"
             HandlerList.unregisterAll(hooks)
-            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
+            normal() shouldBe "lands_unavailable"
+        }
+    }
+
+    test("Lands fingerprints distinguish moved and replaced claims and a later lock blocks them all") {
+        guardScenario { paper, _, target, _ ->
+            val provider = paper.createSimplePlugin("Lands")
+            val x = -17
+            val z = 23
+            val owner = UUID.randomUUID()
+            val original = testLand("first-synthetic-land", owner)
+            val index = mutableMapOf((x - 2 to z - 2) to original)
+            val landWorld = mockk<LandWorld> {
+                every { world } returns target
+                every { getLandByUnloadedChunk(any(), any()) } answers { index[firstArg<Int>() to secondArg<Int>()] }
+            }
+            val integration = mockk<LandsIntegration> {
+                every { onLoad(any()) } answers { firstArg<Runnable>().run() }
+                every { getWorld(target) } returns landWorld
+            }
+            val health = mockk<LandsClaimHealth> {
+                every { readable(landWorld) } returns true
+                every { locked(landWorld, any(), any()) } returns false
+            }
+            paper.server.pluginManager.registerEvents(TestLandsBlockHooks(), provider)
+            val lands = LandsClaims(integration, provider, health)
+            fun status() = lands.status(target, x, z, 2, required = true, withFingerprint = true)
+
+            val bufferOnly = status()
+            bufferOnly.lands shouldBe true
+            bufferOnly.rejection shouldBe null
+            bufferOnly.fingerprint.length shouldBe 64
+            status() shouldBe bufferOnly
+            index.clear()
+            index[x to z] = original
+            val direct = status()
+            direct.lands shouldBe true
+            (direct.fingerprint == bufferOnly.fingerprint) shouldBe false
+            index[x to z] = testLand("second-synthetic-land", owner)
+            (status().fingerprint == direct.fingerprint) shouldBe false
+
+            every { health.locked(landWorld, x + 2, z + 2) } returns true
+            status() shouldBe ClaimStatus(rejection = "lands_unavailable", lands = true)
+            lands.status(target, x, z, 2, true, false).blockingReason() shouldBe "lands_unavailable"
+
+            val uncheckedVersion = LandsClaims(integration, provider, null)
+            uncheckedVersion.status(target, x, z, 2, false, false).blockingReason() shouldBe "lands_claim"
+            uncheckedVersion.status(target, x, z, 2, false, true).rejection shouldBe "lands_unavailable"
         }
     }
 
@@ -117,11 +198,20 @@ class ChunkGuardsTest : FunSpec({
         guardScenario { _, chunk, world, guards ->
             val player = mockk<Player>()
             every { world.players } returns listOf(player)
+            val actor = UUID.randomUUID()
+            every { player.uniqueId } returns actor
             every { player.location } returns Location(world, -17.0, 63.0, 31.0)
             guards.rejection(chunk, 1, 0) shouldBe "player_nearby"
             guards.rejection(chunk, 0, 0) shouldBe null
             every { player.location } returns Location(world, -16.0, 63.0, 15.0)
             guards.rejection(chunk, 0, 0) shouldBe "player_nearby"
+            guards.rejection(chunk, 0, 0, actor = actor, allowedClaims = ClaimStatus()) shouldBe null
+            val other = mockk<Player> {
+                every { uniqueId } returns UUID.randomUUID()
+                every { location } returns Location(world, -16.0, 63.0, 15.0)
+            }
+            every { world.players } returns listOf(player, other)
+            guards.rejection(chunk, 0, 0, actor = actor, allowedClaims = ClaimStatus()) shouldBe "player_nearby"
         }
     }
 
@@ -140,6 +230,24 @@ class ChunkGuardsTest : FunSpec({
         }
     }
 
+    test("a forced plan can work around a Lands bell and its barrel only while both stay protected") {
+        guardScenario { _, chunk, _, guards ->
+            val bell = mockk<BlockState> {
+                every { type } returns Material.BELL
+                every { x } returns -16
+                every { z } returns 7
+                every { y } returns 64
+            }
+            every { chunk.getTileEntities(false) } returns arrayOf(bell)
+            val fixed = preservedTiles(chunk, true)
+            fixed shouldBe setOf(tileKey(0, 64, 7), tileKey(0, 63, 7))
+            guards.rejection(chunk, 0, 0, preserved = fixed) shouldBe "block_entity"
+            guards.rejection(chunk, 0, 0, allowedClaims = ClaimStatus(), preserved = fixed) shouldBe null
+            every { bell.y } returns 65
+            guards.rejection(chunk, 0, 0, allowedClaims = ClaimStatus(), preserved = fixed) shouldBe "changed_during_work"
+        }
+    }
+
     test("block entities and player possessions keep the whole chunk out of regeneration") {
         guardScenario { _, chunk, _, guards ->
             val tile = mockk<BlockState>()
@@ -148,11 +256,13 @@ class ChunkGuardsTest : FunSpec({
             guards.rejection(chunk, 0, 0) shouldBe null
             every { tile.type } returns Material.CHEST
             guards.rejection(chunk, 0, 0) shouldBe "block_entity"
+            guards.rejection(chunk, 0, 0, allowedClaims = ClaimStatus()) shouldBe "block_entity"
             every { chunk.getTileEntities(false) } returns emptyArray()
             val pet = mockk<Tameable> { every { isTamed } returns true }
             listOf(mockk<ItemFrame>(), mockk<ArmorStand>(), mockk<Vehicle>(), pet).forEach { entity ->
                 every { chunk.entities } returns arrayOf<Entity>(entity)
                 guards.rejection(chunk, 0, 0) shouldBe "protected_entity"
+                guards.rejection(chunk, 0, 0, allowedClaims = ClaimStatus()) shouldBe "protected_entity"
             }
         }
     }
@@ -185,6 +295,11 @@ class ChunkGuardsTest : FunSpec({
         }
     }
 })
+
+private fun testLand(id: String, owner: UUID) = mockk<Land> {
+    every { ulid } returns object : ULID { override fun toString() = id }
+    every { ownerUID } returns owner
+}
 
 private class TestLandsBlockHooks : Listener {
     @EventHandler

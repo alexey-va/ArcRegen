@@ -131,6 +131,11 @@ class RegenTest : FunSpec({
             diff.blocks shouldBe listOf(Change(0, -4, 0, marker, stone), Change(15, -1, 15, marker, stone))
             diff.biomes shouldBe listOf(Change(8, -4, 4, Biome.DESERT, Biome.PLAINS))
             TerrainDiff.compare(b, b, -4, 0, config()).size shouldBe 0
+            val fixed = setOf(tileKey(0, -4, 0), tileKey(11, -1, 5))
+            val protected = TerrainDiff.compare(a, b, -4, 0, config(), preserved = fixed)
+            protected.protectedTiles shouldBe 1
+            protected.blocks shouldBe diff.blocks.takeLast(1)
+            protected.biomes.size shouldBe 0
             TerrainDiff.compare(a, b, -4, 0, config(), Clip(0, 0, 0, 0)).blocks shouldBe diff.blocks.take(1)
             TerrainDiff.compare(a, b, -4, 0, config(), Clip(8, 4, 10, 7)).size shouldBe 0
             TerrainDiff.compare(a, b, -4, 0, config(), Clip(8, 4, 11, 7)).biomes shouldBe diff.biomes
