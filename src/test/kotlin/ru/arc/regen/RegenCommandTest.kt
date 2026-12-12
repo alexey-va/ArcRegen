@@ -58,6 +58,73 @@ class RegenCommandTest : FunSpec({
         shouldThrow<IllegalStateException> { RegenCommand.parse(arrayOf("r", "2", "--forc")) }
     }
 
+    test("player radius shortcuts use the current chunk and apply ordinary rules immediately") {
+        val ordinary = listOf(
+            emptyList<String>() to listOf("radius", "0"),
+            listOf("2") to listOf("radius", "2"),
+            listOf("r", "2") to listOf("r", "2"),
+            listOf("R", "15", "--now") to listOf("r", "15"),
+        )
+        for ((input, args) in ordinary) {
+            RegenCommand.parsePlayer(input.toTypedArray()) shouldBe RegenCommand("radius", args, force = false, now = true)
+        }
+        val forced = listOf(
+            listOf("--force") to listOf("radius", "0"),
+            listOf("2", "--force") to listOf("radius", "2"),
+            listOf("radius", "2", "--force") to listOf("radius", "2"),
+        )
+        for ((input, args) in forced) {
+            RegenCommand.parsePlayer(input.toTypedArray()) shouldBe RegenCommand("radius", args, force = true, now = false)
+        }
+    }
+
+    test("legacy status and explicit previews stay read only while the short alias writes immediately") {
+        RegenCommand.parsePlayer(emptyArray(), "arcregen").action shouldBe "status"
+        RegenCommand.parsePlayer(emptyArray(), "regen").now shouldBe true
+        RegenCommand.parsePlayer(arrayOf("r", "2"), "arcregen").now shouldBe false
+        RegenCommand.parsePlayer(arrayOf("radius", "1"), "arcregen:arcregen").now shouldBe false
+        RegenCommand.parsePlayer(arrayOf("r", "2", "--now"), "arcregen").now shouldBe true
+        RegenCommand.parsePlayer(arrayOf("r", "2", "--force"), "arcregen").now shouldBe false
+    }
+
+    test("player full commands keep their explicit modes and console keeps its status default") {
+        for (line in listOf(
+            "radius vanilla -18 2 1", "r vanilla -18 2 15 original --force", "radius vanilla -18 2 1 --now",
+            "preview vanilla 1 -3", "area vanilla 1 2 3 4 --force", "region vanilla 1 -3 original",
+            "check vanilla 1 -3", "prepare vanilla original", "apply 123456789abc --force", "status", "cancel", "help",
+        )) {
+            val input = line.split(" ").toTypedArray()
+            RegenCommand.parsePlayer(input) shouldBe RegenCommand.parse(input)
+        }
+        RegenCommand.parse(emptyArray()) shouldBe RegenCommand("status", emptyList(), force = false, now = false)
+        RegenCommand.parse(arrayOf("radius", "vanilla", "-18", "2", "1")).now shouldBe false
+    }
+
+    test("player radius rejects invalid numbers, surplus arguments and mixed modes") {
+        for (line in listOf(
+            "-1", "16", "2147483648", "2.5", "2 extra", "2 1 2 3", "--force 2",
+            "r", "r 2 extra", "radius x", "radius vanilla 1 2 -1", "radius vanilla 1 2 2147483648",
+            "radius vanilla 1 2 1 original extra", "--force --force", "2 --force --now", "r 2 --now --force",
+        )) {
+            shouldThrow<IllegalArgumentException> { RegenCommand.parsePlayer(line.split(" ").toTypedArray()) }
+        }
+        shouldThrow<IllegalStateException> { RegenCommand.parsePlayer(arrayOf("2", "--forc")) }
+    }
+
+    test("player tab only offers radii, permitted force and explicitly prefixed commands") {
+        val numbers = listOf("0", "1", "2")
+        playerSuggestions(emptyArray(), false) shouldBe numbers
+        playerSuggestions(arrayOf(""), true) shouldBe numbers + "--force"
+        playerSuggestions(arrayOf("R", "1"), false) shouldBe listOf("1", "10", "11", "12", "13", "14", "15")
+        playerSuggestions(arrayOf("2", "--f"), true) shouldBe listOf("--force")
+        playerSuggestions(arrayOf("2", "--f"), false) shouldBe emptyList<String>()
+        playerSuggestions(arrayOf("radius", "2", "--"), true) shouldBe listOf("--force")
+        playerSuggestions(arrayOf("r", "16", ""), true) shouldBe emptyList<String>()
+        playerSuggestions(arrayOf("sta"), true) shouldBe listOf("status")
+        playerSuggestions(arrayOf("ca"), true) shouldBe listOf("cancel")
+        playerSuggestions(arrayOf("pre"), true) shouldBe emptyList<String>()
+    }
+
     test("force requires both permissions even for a namespaced command") {
         val player = mockk<Player>()
         for (admin in listOf(false, true)) for (force in listOf(false, true)) {
@@ -70,11 +137,51 @@ class RegenCommandTest : FunSpec({
         suggestions(arrayOf("r", "1", "--f"), true) shouldBe listOf("--force")
     }
 
+    test("only the owner's ordinary block edits can be recalculated while awaiting a forced confirmation") {
+        val actor = UUID.randomUUID()
+        val by = actor.toString()
+        val plans = Confirmations()
+        val forced = Preview(selection, approved, by, claims = mapOf(id to ClaimStatus()), repeatCommand = "/regen 1 --force")
+        plans.save(forced)
+        shouldThrow<IllegalStateException> { plans.requirePlan(by, forced.token, true) }
+        plans.touch(id, actor)
+        forced.invalidated(id) shouldBe false
+        plans.touch(id, UUID.randomUUID())
+        forced.invalidated(id) shouldBe true
+        for (other in listOf(force(by), Preview(selection.copy(force = false), approved, by))) {
+            plans.save(other)
+            plans.touch(id)
+            other.invalidated(id) shouldBe true
+        }
+        val coded = force(by)
+        plans.save(coded)
+        plans.touch(id, actor)
+        coded.invalidated(id) shouldBe true
+        val safe = Preview(selection.copy(force = false), approved, by)
+        plans.save(safe)
+        plans.touch(id, actor)
+        safe.invalidated(id) shouldBe true
+    }
+
     test("a dangerous plan must cover every chunk with readable claim data") {
         shouldThrow<IllegalArgumentException> { Preview(selection, approved, "player") }
         shouldThrow<IllegalArgumentException> {
             Preview(selection, approved, "player", claims = mapOf(id to ClaimStatus(rejection = "lands_unavailable")))
         }
+    }
+
+    test("a repeat confirms only an identical request by the same sender in the same area for two minutes") {
+        val command = "/regen 1 --force"
+        val plan = Preview(selection, approved, "player", claims = mapOf(id to ClaimStatus()), repeatCommand = command)
+        plan.matchesRepeat("player", selection, command) shouldBe true
+        plan.matchesRepeat("other", selection, command) shouldBe false
+        plan.matchesRepeat("player", selection.copy(force = false), command) shouldBe false
+        plan.matchesRepeat("player", selection.copy(source = world), command) shouldBe false
+        plan.matchesRepeat("player", selection.copy(target = ref), command) shouldBe false
+        plan.matchesRepeat("player", selection.copy(area = RegenArea.radius(0, -17, 1)), command) shouldBe false
+        plan.matchesRepeat("player", selection, "/regen 2 --force") shouldBe false
+        plan.matchesRepeat("player", selection, command, plan.created + 120_000_000_000L) shouldBe false
+        force("player").matchesRepeat("player", selection, command) shouldBe false
     }
 
     test("codes bind the player, selection and explicit confirmation mode independently") {

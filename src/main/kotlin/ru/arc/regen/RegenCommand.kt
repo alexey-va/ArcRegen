@@ -22,6 +22,28 @@ internal fun suggestions(args: Array<out String>, canForce: Boolean): List<Strin
     return choices.filter { it.startsWith(part, ignoreCase = true) }
 }
 
+private val playerRadii = 0..15
+private val radiusArguments = playerRadii.map(Int::toString)
+private val radiusNames = listOf("r", "radius")
+
+private fun String.isPlayerRadius() = toIntOrNull()?.let { it in playerRadii } == true
+
+internal fun playerSuggestions(args: Array<out String>, canForce: Boolean): List<String> {
+    val part = args.lastOrNull().orEmpty()
+    val name = args.firstOrNull().orEmpty().lowercase()
+    val force = if (canForce) listOf("--force") else emptyList()
+    val choices = when {
+        args.size <= 1 && part.isEmpty() -> listOf("0", "1", "2") + force
+        args.size <= 1 -> radiusArguments + force +
+            radiusNames + listOf("status", "cancel")
+        args.size == 2 && name in radiusNames -> radiusArguments
+        args.size == 2 && args[0].isPlayerRadius() -> force
+        args.size == 3 && name in radiusNames && args[1].isPlayerRadius() -> force
+        else -> emptyList()
+    }
+    return choices.filter { it.startsWith(part, ignoreCase = true) }
+}
+
 internal const val ADMIN = "arcregen.admin"
 internal const val FORCE = "arcregen.force"
 
@@ -31,6 +53,29 @@ internal data class RegenCommand(
     val action: String, val args: List<String>, val force: Boolean, val now: Boolean,
 ) {
     companion object {
+        fun parsePlayer(input: Array<out String>, label: String = "regen"): RegenCommand {
+            val legacy = label.substringAfter(':').equals("arcregen", ignoreCase = true)
+            if (legacy && input.isEmpty()) return parse(input)
+            val first = input.firstOrNull()
+            if (first == null || first == "--force" && input.size == 1) {
+                val force = first != null
+                return RegenCommand("radius", listOf("radius", "0"), force = force, now = !force)
+            }
+            val shorthand = !first.startsWith("--") && first.firstOrNull()?.let { it.isDigit() || it in "+-" } == true
+            val command = parse(if (shorthand) arrayOf("radius", *input) else input)
+            if (command.action != "radius") return command
+
+            val args = command.args
+            val local = args.size == 2
+            require(local || (!shorthand && args.size in 5..6)) { "Используйте /regen [радиус] [--force]" }
+            val radius = args[if (local) 1 else 4]
+            require(radius.isPlayerRadius()) { "Радиус в чанках от 0 до 15" }
+            if (!local) return command
+            // The old /arcregen r N syntax used to be a preview. Do not silently turn it into a write.
+            val immediate = !command.force && (!legacy || shorthand || command.now)
+            return command.copy(args = listOf(args[0].lowercase(), radius), now = immediate)
+        }
+
         fun parse(input: Array<out String>): RegenCommand {
             val name = input.firstOrNull()?.lowercase() ?: "status"
             val action = if (name == "r") "radius" else name
@@ -76,7 +121,7 @@ internal class Confirmations {
     }
 
     fun requirePlan(owner: String, token: String, force: Boolean): Preview {
-        val plan = checkNotNull(get(owner)?.takeIf { it.valid(owner, token) }) { "Нужен действующий код вашей проверки" }
+        val plan = checkNotNull(get(owner)?.takeIf { it.repeatCommand == null && it.valid(owner, token) }) { "Нужен действующий код вашей проверки" }
         require(plan.selection.force == force) {
             if (plan.selection.force) "Опасная операция. Подтвердите с --force"
             else "Проверка выполнена без --force. Повторите её для обхода защиты"
@@ -84,7 +129,14 @@ internal class Confirmations {
         return plan
     }
 
-    fun touch(id: ChunkId) = byOwner.values.forEach { it.touch(id) }
+    fun touch(id: ChunkId, actor: java.util.UUID? = null) {
+        for (plan in byOwner.values) {
+            // The confirming admin may still be digging. Inventory events and other people
+            // always invalidate affected chunks. The active write has its own live guards.
+            if (plan.recalculateTerrain && id.world == plan.selection.target && actor?.toString() == plan.owner) continue
+            plan.touch(id)
+        }
+    }
     fun drop(owner: String) = byOwner.remove(owner) != null
     fun clear() = byOwner.clear()
 }

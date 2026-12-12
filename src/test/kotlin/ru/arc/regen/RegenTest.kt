@@ -140,6 +140,12 @@ class RegenTest : FunSpec({
             TerrainDiff.compare(a, b, -4, 0, config(), Clip(8, 4, 10, 7)).size shouldBe 0
             TerrainDiff.compare(a, b, -4, 0, config(), Clip(8, 4, 11, 7)).biomes shouldBe diff.biomes
             (diff.digest() == diff.copy(blocks = diff.blocks.reversed()).digest()) shouldBe false
+            val drift = diff.copy(blocks = diff.blocks.drop(1), biomes = emptyList())
+            (diff.digest() == drift.digest()) shouldBe false
+            diff.digest(force = true) shouldBe drift.digest(force = true)
+            val changedTiles = diff.copy(containers = diff.blocks.take(1))
+            (diff.digest(true) == changedTiles.digest(true)) shouldBe false
+            (changedTiles.digest(true) == diff.copy(containers = diff.blocks.takeLast(1)).digest(true)) shouldBe false
             (diff.digest() == TerrainDiff.compare(b, a, -4, 0, config()).digest()) shouldBe false
             shouldThrow<IllegalStateException> {
                 TerrainDiff.compare(a, b, -4, 0, config().copy(maxBlocks = 1))

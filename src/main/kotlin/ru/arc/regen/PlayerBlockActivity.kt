@@ -21,40 +21,45 @@ import org.bukkit.event.player.PlayerHarvestBlockEvent
 import org.bukkit.event.player.PlayerInteractEvent
 import org.bukkit.inventory.DoubleChestInventory
 import org.bukkit.inventory.Inventory
+import java.util.UUID
 
 /** Track the affected block rather than the player's position. There is no movement or hopper listener. */
-internal class PlayerBlockActivity(private val touch: (World, Int, Int) -> Unit) : Listener {
-    private fun block(block: Block) = touch(block.world, block.x, block.z)
+internal class PlayerBlockActivity(private val touch: (World, Int, Int, UUID?) -> Unit) : Listener {
+    private fun block(block: Block, actor: UUID?) =
+        touch(block.world, block.x, block.z, actor?.takeUnless { ContainerEdits.isContainer(block.type) })
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun place(event: BlockPlaceEvent) {
         if (!event.canBuild()) return
-        if (event is BlockMultiPlaceEvent) event.replacedBlockStates.forEach { touch(it.world, it.x, it.z) }
-        else block(event.blockPlaced)
+        if (event is BlockMultiPlaceEvent) {
+            for (state in event.replacedBlockStates) {
+                block(state.block, event.player.uniqueId.takeUnless { ContainerEdits.isContainer(state.type) })
+            }
+        } else block(event.blockPlaced, event.player.uniqueId.takeUnless { ContainerEdits.isContainer(event.blockReplacedState.type) })
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun destroy(event: BlockBreakEvent) = block(event.block)
+    fun destroy(event: BlockBreakEvent) = block(event.block, event.player.uniqueId)
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun pour(event: PlayerBucketEmptyEvent) = block(event.block)
+    fun pour(event: PlayerBucketEmptyEvent) = block(event.block, event.player.uniqueId)
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun fill(event: PlayerBucketFillEvent) = block(event.block)
+    fun fill(event: PlayerBucketFillEvent) = block(event.block, event.player.uniqueId)
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun sign(event: SignChangeEvent) = block(event.block)
+    fun sign(event: SignChangeEvent) = block(event.block, event.player.uniqueId)
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun harvest(event: PlayerHarvestBlockEvent) = block(event.harvestedBlock)
+    fun harvest(event: PlayerHarvestBlockEvent) = block(event.harvestedBlock, event.player.uniqueId)
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun pick(event: PlayerPickBlockEvent) = block(event.block)
+    fun pick(event: PlayerPickBlockEvent) = block(event.block, event.player.uniqueId)
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun use(event: PlayerInteractEvent) {
         if (event.action == Action.RIGHT_CLICK_BLOCK || event.action == Action.LEFT_CLICK_BLOCK) {
-            event.clickedBlock?.let(::block)
+            event.clickedBlock?.let { block(it, event.player.uniqueId) }
         }
     }
 
@@ -76,6 +81,6 @@ internal class PlayerBlockActivity(private val touch: (World, Int, Int) -> Unit)
 
     private fun holder(inventory: Inventory) {
         val state = inventory.getHolder(false) as? BlockState ?: return
-        if (state.isPlaced) touch(state.world, state.x, state.z)
+        if (state.isPlaced) touch(state.world, state.x, state.z, null)
     }
 }

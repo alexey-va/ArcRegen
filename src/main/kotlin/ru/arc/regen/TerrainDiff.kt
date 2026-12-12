@@ -21,14 +21,16 @@ data class TerrainDiff(
     val containerStart get() = blocks.size + biomes.size
     val size get() = containerStart + containers.size
 
-    /** Evaluated on the comparison worker. Include both ends and all properties of each change. */
-    fun digest(): String {
+    /** A repeated force command approves terrain in the selected chunks, never a different set of container edits. */
+    fun digest(force: Boolean = false): String {
         val hash = MessageDigest.getInstance("SHA-256")
         fun add(kind: Char, change: Change<*>, before: String, after: String) {
             hash.update("$kind ${change.x} ${change.y} ${change.z} $before $after\n".encodeToByteArray())
         }
-        for (c in blocks) add('B', c, c.before.asString, c.after.asString)
-        for (c in biomes) add('M', c, c.before.key.toString(), c.after.key.toString())
+        if (!force) {
+            for (c in blocks) add('B', c, c.before.asString, c.after.asString)
+            for (c in biomes) add('M', c, c.before.key.toString(), c.after.key.toString())
+        }
         for (c in containers) add('C', c, c.before.asString, c.after.asString)
         return HexFormat.of().formatHex(hash.digest())
     }

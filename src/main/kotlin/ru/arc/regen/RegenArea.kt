@@ -79,6 +79,7 @@ internal class Preview(
     val token: String = UUID.randomUUID().toString().replace("-", "").take(12),
     val claims: Map<ChunkId, ClaimStatus> = emptyMap(),
     val overview: String = selection.area.label,
+    val repeatCommand: String? = null,
 ) {
     init {
         require(if (selection.force) claims.keys == approved.keys && claims.values.all { it.rejection == null }
@@ -91,7 +92,12 @@ internal class Preview(
     }
     fun invalidated(id: ChunkId) = id in invalid
 
-    val minutes = if (selection.area.count > 1) 10L else 2L
+    val recalculateTerrain get() = selection.force && repeatCommand != null
+
+    fun matchesRepeat(sender: String, request: Selection, command: String, now: Long = System.nanoTime()) =
+        request == selection && repeatCommand == command && valid(sender, token, now)
+
+    val minutes = if (repeatCommand == null && selection.area.count > 1) 10L else 2L
     fun valid(sender: String, value: String, now: Long = System.nanoTime()) =
         owner == sender && token == value && now - created in 0 until TimeUnit.MINUTES.toNanos(minutes)
 }

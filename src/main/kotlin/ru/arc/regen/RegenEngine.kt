@@ -45,9 +45,18 @@ internal class RegenEngine(
     val busy get() = active != null
     val manualPending get() = pending.pending
     private var last = "—"
+    private var lastBrief = "Заданий пока не было"
 
-    fun changed(id: ChunkId) {
-        pending.touch(id)
+    fun disconnect(player: UUID) {
+        pending.drop(player.toString())
+        active?.takeIf { it.actor == player }?.let {
+            it.cancelled = true
+            it.current?.interrupt()
+        }
+    }
+
+    fun changed(id: ChunkId, actor: UUID? = null) {
+        pending.touch(id, actor)
         active?.let { batch ->
             if (batch.selection.contains(id)) {
                 val target = id.copy(world = batch.selection.target)
@@ -62,9 +71,28 @@ internal class RegenEngine(
         return pending.get(owner)?.let { "Ваша проверка — ${it.overview}" } ?: "Последнее задание — $last"
     }
 
+    fun playerStatus(owner: String, reply: (String) -> Unit) {
+        val batch = active
+        when {
+            batch != null -> reply(batch.progress())
+            pending.get(owner) != null -> prompt(owner, reply)
+            else -> reply(lastBrief)
+        }
+    }
+
     fun prompt(owner: String, reply: (String) -> Unit) {
         if (busy) return
         val plan = pending.get(owner) ?: return
+        if (plan.repeatCommand != null) {
+            if (!plan.selection.force) {
+                reply("Подходит чанков — ${plan.approved.size}. Повторите ${plan.repeatCommand}")
+                return
+            }
+            val protected = plan.claims.values.count { it.claimed }
+            val scope = if (protected == 0) "чанков ${plan.approved.size}" else "под защитой $protected/${plan.approved.size}"
+            reply("Опасно! Сброс блоков и вещей · $scope\nПовторите ${plan.repeatCommand}")
+            return
+        }
         if (plan.selection.force) {
             reply("Опасно! Обход срока и приватов")
             reply("Чанков в привате или буфере — ${plan.claims.values.count { it.claimed }}")
@@ -76,6 +104,12 @@ internal class RegenEngine(
 
     fun preview(selection: Selection, owner: String, reply: (String) -> Unit) =
         start(Batch(selection, owner, null, reply))
+
+    fun confirmOrPreview(selection: Selection, owner: String, command: String, reply: (String) -> Unit) {
+        require(selection.radius)
+        val match = pending.get(owner)?.takeIf { it.matchesRepeat(owner, selection, command) }
+        start(Batch(selection, owner, match, reply, repeatCommand = command))
+    }
 
     fun immediate(selection: Selection, owner: String, reply: (String) -> Unit) {
         require(selection.radius && !selection.force) { "--now нельзя сочетать с обходом защиты" }
@@ -112,8 +146,10 @@ internal class RegenEngine(
             plugin.logger.info("Force confirmed by ${batch.owner} for ${batch.target.name} ${batch.selection.area.label}, chunks=${batch.total}")
         }
         active = batch
-        if (batch.total > 1) batch.reply(if (batch.actor == null) batch.summary(batch.mode) + ". /arcregen status, /arcregen cancel"
-            else "${batch.mode} — чанков ${batch.total}")
+        if (batch.total > 1 && batch.actor == null) batch.reply(batch.summary(batch.mode) + ". /arcregen status, /arcregen cancel")
+        if (batch.actor != null && batch.total > 1) {
+            Bukkit.getPlayer(batch.actor)?.sendActionBar(net.kyori.adventure.text.Component.text(batch.progress()))
+        }
         batch.next()
     }
 
@@ -135,7 +171,7 @@ internal class RegenEngine(
 
     private inner class Batch(
         val selection: Selection, val owner: String?, val proof: Preview?, val reply: (String) -> Unit,
-        immediate: Boolean = false,
+        immediate: Boolean = false, val repeatCommand: String? = null,
     ) {
         val actor = when (owner) {
             null, "console", "remote-console" -> null
@@ -168,6 +204,22 @@ internal class RegenEngine(
         private var containers = 0
         private var kept = 0
         private var protectedTiles = 0
+
+        fun progress() = "$mode · проверено $done из $total"
+
+        private fun brief(state: String): String {
+            val reasons = skips.entries.filter { it.key != "unchanged" }.sortedByDescending { it.value }
+            val main = when {
+                cancelled -> "Остановлено · изменено чанков $affected"
+                affected == 0 && reasons.isEmpty() -> "Всё совпадает с эталоном"
+                affected == 0 -> "Без изменений"
+                else -> "$state · чанков $affected · блоков $blocks" +
+                    if (biomes > 0) " · ячеек биома $biomes" else ""
+            }
+            if (reasons.isEmpty()) return main
+            val note = reasons.take(2).joinToString(" · ") { "${reasonLabel(it.key)} — ${it.value}" }
+            return "$main. $note" + if (reasons.size > 2) " · ещё ${reasons.drop(2).sumOf { it.value }}" else ""
+        }
 
         fun summary(state: String): String {
             val reasons = if (skips.isEmpty()) "" else skips.entries.joinToString(", ", " (", ")") { "${it.key}=${it.value}" }
@@ -246,21 +298,15 @@ internal class RegenEngine(
             last = summary(state)
             if (failure != null && owner != null) plugin.logger.warning(last)
             if (selection.force && !previewOnly) plugin.logger.info(last)
-            if (actor == null || failure != null) reply(last)
-            else {
-                reply("$state — ${target.name} ($done/$total)")
-                reply(selection.area.label)
-                reply("Чанков — $affected, блоков — $blocks")
-                reply("Контейнеров — $containers, биомов — $biomes")
-                if (kept > 0) reply("Сохранено частей контейнеров — $kept")
-                if (protectedTiles > 0) reply("Сохранено служебных блоков — $protectedTiles")
-                skips.forEach { (code, count) -> reply("${reasonLabel(code)} — $count") }
-            }
-            if (previewOnly && failure == null && !cancelled && approved.isNotEmpty()) {
-                val next = Preview(selection, approved, checkNotNull(owner), claims = claims, overview = last)
+            val confirm = previewOnly && failure == null && !cancelled && approved.isNotEmpty()
+            lastBrief = if (failure == null) brief(state) else "Ошибка · $failure"
+            if (actor == null) reply(last)
+            else if (!confirm || repeatCommand == null) reply(lastBrief)
+            if (confirm) {
+                val next = Preview(selection, approved, checkNotNull(owner), claims = claims, overview = last, repeatCommand = repeatCommand)
                 touched.forEach(next::touch)
                 pending.save(next)
-                reply("Подтвердите за ${next.minutes} мин")
+                if (repeatCommand == null) reply("Подтвердите за ${next.minutes} мин")
                 prompt(owner, reply)
             }
         }
@@ -303,7 +349,7 @@ internal class RegenEngine(
         private var loading: CompletableFuture<Chunk>? = null
         private var destination: Chunk? = null
         private var snapshot: ChunkSnapshot? = null
-        private var reference: Chunk? = null
+        private var reading: CompletableFuture<ReferenceRead>? = null
         private var comparing: CompletableFuture<Pair<TerrainDiff, String>>? = null
         private var verified = 0
         private var checkedTick: Int? = null
@@ -382,33 +428,34 @@ internal class RegenEngine(
                     terrain.validate(target, source)
                     requestTarget()
                 }
-                destination = loaded(target) ?: return false
+                destination = loadedTarget() ?: return false
                 if (batch.selection.force) preserved = preservedTiles(checkNotNull(destination), expireContainers)
                 checkTarget()
                 snapshot = checkNotNull(destination).getChunkSnapshot(false, true, false)
-                loading = source.getChunkAtAsync(id.x, id.z, true)
+                loading = null
+                reading = readReference(source, id.x, id.z, batch.selection.force, expireContainers) {
+                    !closed && active === batch && batch.current === this && work?.isDone == false &&
+                        Bukkit.getWorld(batch.selection.source) === source
+                }
                 return false
             }
-            if (reference == null) {
-                reference = loaded(source) ?: return false
-                loading = null
-                check(source.players.isEmpty()) { "В эталоне есть игроки" }
-                val ref = checkNotNull(reference)
-                val fixed = if (batch.selection.force) checkNotNull(preserved) + preservedTiles(ref, expireContainers)
-                else {
-                    check(!hasProtectedTiles(ref, expireContainers)) { "reference_block_entity" }
-                    emptySet()
-                }
+            if (comparing == null) {
+                val future = checkNotNull(reading)
+                if (!queue.await(future)) return false
+                val ref = checkNotNull(future.getNow(null))
+                reading = null
+                val fixed = preserved.orEmpty() + ref.preserved
                 val a = checkNotNull(snapshot)
                 snapshot = null
-                val b = checkNotNull(reference).getChunkSnapshot(false, true, false)
+                val b = ref.snapshot
                 val bottom = target.minHeight
                 val top = target.maxHeight
                 val window = clip
                 val includeContainers = expireContainers
+                val recalculate = batch.repeatCommand != null && batch.selection.force
                 comparing = worker.submit {
                     val diff = TerrainDiff.compare(a, b, bottom, top, settings, window, includeContainers, fixed)
-                    diff to diff.digest()
+                    diff to diff.digest(recalculate)
                 }
                 return false
             }
@@ -424,7 +471,6 @@ internal class RegenEngine(
             val chunk = readyTarget() ?: return false
             if (checkedTick != Bukkit.getCurrentTick()) {
                 checkTarget()
-                check(checkNotNull(reference).isLoaded) { "Эталон выгружен" }
                 checkedTick = Bukkit.getCurrentTick()
             }
             if (verified < diff.size) {
@@ -437,7 +483,9 @@ internal class RegenEngine(
                     inventories.values.forEach(hash::update)
                     digest = checkNotNull(digest) + HexFormat.of().formatHex(hash.digest())
                 }
-                check(batch.proof == null || batch.proof.approved[id] == digest) { "changed_after_preview" }
+                check(batch.proof == null || batch.proof.approved[id] == digest) {
+                    if (batch.proof?.recalculateTerrain == true) "containers_changed" else "changed_after_preview"
+                }
             }
             if (batch.previewOnly || diff.size == 0) return true
             // A Bukkit plugin ticket promotes a chunk to entity-ticking and can generate neighbours.
@@ -488,21 +536,18 @@ internal class RegenEngine(
             if (loading == null && chunk.isLoaded) return chunk
             check(batch.owner != null && written == 0) { "chunk_unavailable" }
             if (loading == null) requestTarget()
-            val fresh = loaded(target) ?: return null
+            val fresh = loadedTarget() ?: return null
             loading = null
             destination = fresh
             checkedTick = null
             return fresh
         }
 
-        private fun loaded(world: World): Chunk? {
+        private fun loadedTarget(): Chunk? {
             val future = checkNotNull(loading)
             if (!queue.await(future)) return null
             val chunk = checkNotNull(future.getNow(null)) { "not_generated" }
-            check(chunk.world === world && chunk.x == id.x && chunk.z == id.z && chunk.isLoaded) {
-                if (world === source) "reference_unavailable" else "chunk_unavailable"
-            }
-            if (world === source) retain(chunk)
+            check(chunk.world === target && chunk.x == id.x && chunk.z == id.z && chunk.isLoaded) { "chunk_unavailable" }
             return chunk
         }
 
@@ -584,7 +629,7 @@ internal class RegenEngine(
     private companion object {
         fun reasonLabel(code: String) = when (code) {
             "lands_claim", "worldguard_region" -> "Приват или его буфер"
-            "history_warmup" -> "Ещё нет полной истории"
+            "history_warmup" -> "Ещё действует защита по времени"
             "recent_activity" -> "Действует защита по времени"
             "claims_changed" -> "Приваты изменились"
             "activity", "changed_after_preview", "changed_during_work" -> "Изменилось после проверки"
@@ -597,6 +642,9 @@ internal class RegenEngine(
             "block_entity", "reference_block_entity" -> "Блоки с данными"
             "container_boundary" -> "Сундук на границе"
             "container_viewed" -> "Открытый контейнер"
+            "containers_changed" -> "Изменились контейнеры"
+            "reference_unavailable" -> "Не загрузился эталон"
+            "chunk_unavailable" -> "Не загрузился чанк мира"
             "container_unavailable" -> "Недоступный контейнер"
             "outside_border" -> "За границей мира"
             "block_change_limit", "biome_change_limit" -> "Превышен лимит изменений"
@@ -607,7 +655,7 @@ internal class RegenEngine(
             "lands_claim", "worldguard_region", "block_entity", "reference_block_entity",
             "protected_entity", "protected_block", "protected_biome", "player_nearby", "actor_position",
             "activity", "claims_changed", "recent_activity", "history_warmup", "container_boundary", "container_viewed",
-            "container_unavailable", "changed_after_preview", "changed_during_work", "outside_border",
+            "container_unavailable", "containers_changed", "changed_after_preview", "changed_during_work", "outside_border",
             "not_generated", "chunk_unavailable", "reference_unavailable", "block_change_limit", "biome_change_limit",
         )
     }

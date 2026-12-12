@@ -9,6 +9,8 @@ import org.bukkit.Material
 import org.bukkit.block.BlockFace
 import org.bukkit.block.Container
 import org.bukkit.event.block.Action
+import org.bukkit.event.block.BlockBreakEvent
+import org.bukkit.event.block.BlockPlaceEvent
 import org.bukkit.event.inventory.InventoryOpenEvent
 import org.bukkit.event.player.PlayerInteractEvent
 import org.bukkit.inventory.DoubleChestInventory
@@ -23,7 +25,10 @@ class PlayerBlockActivityTest : FunSpec({
             val block = world.getBlockAt(-17, 100, 31)
             block.type = Material.STONE
             val visited = mutableListOf<ChunkId>()
-            val listener = PlayerBlockActivity { w, x, z -> visited.add(ChunkId(w.uid, x shr 4, z shr 4)) }
+            val listener = PlayerBlockActivity { w, x, z, actor ->
+                actor shouldBe player.uniqueId
+                visited.add(ChunkId(w.uid, x shr 4, z shr 4))
+            }
             paper.server.pluginManager.registerEvents(listener, paper.createSimplePlugin("ClockTest"))
             fun interact(action: Action, denied: Boolean = false) {
                 val event = PlayerInteractEvent(player, action, null, block, BlockFace.UP)
@@ -38,6 +43,29 @@ class PlayerBlockActivityTest : FunSpec({
             interact(Action.LEFT_CLICK_BLOCK)
             paper.callEvent(PlayerPickBlockEvent(player, block, false, 1, 2))
             visited shouldBe List(3) { ChunkId(world.uid, -2, 1) }
+        }
+    }
+
+    test("replacing or breaking a container invalidates even the admin's own pending force") {
+        MockBukkitTestRuntime.open().use { paper ->
+            val world = paper.addSimpleWorld("vanilla")
+            val player = paper.addPlayer("Builder")
+            val block = world.getBlockAt(4, 80, 5)
+            val actors = mutableListOf<java.util.UUID?>()
+            val listener = PlayerBlockActivity { _, _, _, actor -> actors.add(actor) }
+            block.type = Material.STONE
+            listener.destroy(BlockBreakEvent(block, player))
+            block.type = Material.CHEST
+            listener.destroy(BlockBreakEvent(block, player))
+            val old = block.state
+            block.type = Material.STONE
+            val place = mockk<BlockPlaceEvent>()
+            every { place.canBuild() } returns true
+            every { place.player } returns player
+            every { place.blockPlaced } returns block
+            every { place.blockReplacedState } returns old
+            listener.place(place)
+            actors shouldBe listOf(player.uniqueId, null, null)
         }
     }
 
@@ -60,7 +88,7 @@ class PlayerBlockActivityTest : FunSpec({
                 every { rightSide } returns right
             }
             val visited = mutableListOf<ChunkId>()
-            val listener = PlayerBlockActivity { w, x, z -> visited.add(ChunkId(w.uid, x shr 4, z shr 4)) }
+            val listener = PlayerBlockActivity { w, x, z, _ -> visited.add(ChunkId(w.uid, x shr 4, z shr 4)) }
             listener.open(mockk<InventoryOpenEvent> { every { inventory } returns double })
             visited shouldBe listOf(ChunkId(level.uid, -1, -1), ChunkId(level.uid, 0, -1))
             val virtual = mockk<Inventory> { every { getHolder(false) } returns null }

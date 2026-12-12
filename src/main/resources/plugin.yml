@@ -8,6 +8,7 @@ depend: [ArcCore]
 softdepend: [Iris, Lands, WorldGuard, WorldEdit, FastAsyncWorldEdit, My_Worlds, ArcCivs]
 commands:
   arcregen:
+    aliases: [regen]
     description: Восстановление чанков вокруг игрока или в заданной области
     permission: arcregen.admin
     usage: /arcregen help

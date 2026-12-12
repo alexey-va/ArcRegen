@@ -5,6 +5,7 @@ import org.bukkit.World
 import org.bukkit.event.EventHandler
 import org.bukkit.event.EventPriority
 import org.bukkit.event.Listener
+import org.bukkit.event.player.PlayerQuitEvent
 import org.bukkit.event.world.WorldLoadEvent
 import org.bukkit.plugin.java.JavaPlugin
 import ru.arc.core.LifecycleTaskScope
@@ -157,9 +158,12 @@ internal class RegenActivity(
         }
     }
 
-    private fun activity(world: World, x: Int, z: Int) {
+    @EventHandler(priority = EventPriority.MONITOR)
+    fun quit(event: PlayerQuitEvent) = engine.disconnect(event.player.uniqueId)
+
+    private fun activity(world: World, x: Int, z: Int, actor: java.util.UUID?) {
         val id = ChunkId(world.uid, x shr 4, z shr 4)
-        engine.changed(id)
+        engine.changed(id, actor)
         cancelHint?.invoke(id)
         val rule = settings.rule(world) ?: return
         if (!ready) {
