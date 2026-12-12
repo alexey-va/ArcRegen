@@ -19,6 +19,10 @@ class RegenTest : FunSpec({
         config().rules shouldBe emptyList()
         val rule = config("worlds: [{target: w, reference: r, inactivity-hours: 1}]").rules.single()
         rule.inactivity shouldBe 3600000L
+        rule.expireContainers shouldBe false
+        val expiring = config("worlds: [{target: w, reference: r, inactivity-hours: 720, expire-containers: true}]")
+        expiring.rules.single().expireContainers shouldBe true
+        expiring.rules.single().inactivity shouldBe TimeUnit.DAYS.toMillis(30)
         due(20, rule.inactivity, 3600019) shouldBe false
         due(20, rule.inactivity, 3600020) shouldBe true
         due(20, rule.unclaim, 3600020) shouldBe false
@@ -29,6 +33,9 @@ class RegenTest : FunSpec({
             "worlds: [{target: w, reference: r}, {target: r, reference: s}]",
             "worlds: [{target: w, reference: r}, {target: w, reference: s}]",
             "worlds: [{target: w, reference: r, inactivity-hours: -1}]",
+            "worlds: [{target: w, reference: r, expire-containers: true}]",
+            "worlds: [{target: w, reference: r, inactivity-hours: 0, expire-containers: true}]",
+            "worlds: [{target: w, reference: r, inactivity-hours: 720, expire-containers: 'true'}]",
             "worlds: []\nclaim-radius: -1",
             "worlds: []\ntick-budget-ms: 1000",
         )) shouldThrow<IllegalArgumentException> { config(invalid) }

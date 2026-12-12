@@ -13,6 +13,7 @@ import org.bukkit.Location
 import org.bukkit.Material
 import org.bukkit.World
 import org.bukkit.block.BlockState
+import org.bukkit.block.Container
 import org.bukkit.entity.ArmorStand
 import org.bukkit.entity.Entity
 import org.bukkit.entity.ItemFrame
@@ -153,6 +154,20 @@ class ChunkGuardsTest : FunSpec({
                 every { chunk.entities } returns arrayOf<Entity>(entity)
                 guards.rejection(chunk, 0, 0) shouldBe "protected_entity"
             }
+        }
+    }
+
+    test("allowing containers does not waive other chunk and tile protection") {
+        guardScenario { _, chunk, _, guards ->
+            val barrel = mockk<Container> { every { type } returns Material.BARREL }
+            every { chunk.getTileEntities(false) } returns arrayOf<BlockState>(barrel)
+            guards.rejection(chunk, 0, 0) shouldBe "block_entity"
+            guards.rejection(chunk, 0, 0, allowContainers = true) shouldBe null
+            hasProtectedTiles(chunk, allowContainers = true) shouldBe false
+
+            val sign = mockk<BlockState> { every { type } returns Material.OAK_SIGN }
+            every { chunk.getTileEntities(false) } returns arrayOf<BlockState>(barrel, sign)
+            guards.rejection(chunk, 0, 0, allowContainers = true) shouldBe "block_entity"
         }
     }
 

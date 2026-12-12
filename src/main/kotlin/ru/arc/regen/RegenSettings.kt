@@ -4,7 +4,10 @@ import org.bukkit.World
 import org.bukkit.configuration.file.FileConfiguration
 import java.time.Duration
 
-data class WorldPolicy(val target: String, val reference: String, val inactivity: Long, val unclaim: Long)
+data class WorldPolicy(
+    val target: String, val reference: String, val inactivity: Long, val unclaim: Long,
+    val expireContainers: Boolean = false,
+)
 
 data class RegenSettings(
     val rules: List<WorldPolicy>,
@@ -47,7 +50,12 @@ data class RegenSettings(
                     require(value is Int && value in 0..87600) { "Invalid $key" }
                     return Duration.ofHours(value.toLong()).toMillis()
                 }
-                WorldPolicy(name("target"), name("reference"), hours("inactivity-hours"), hours("unclaim-hours"))
+                val inactivity = hours("inactivity-hours")
+                val containers = if (row.containsKey("expire-containers")) row["expire-containers"] else false
+                require(containers is Boolean && (!containers || inactivity > 0)) {
+                    "expire-containers requires a positive inactivity-hours timer"
+                }
+                WorldPolicy(name("target"), name("reference"), inactivity, hours("unclaim-hours"), containers)
             }
             val targets = rules.map { it.target }
             require(targets.size == targets.distinct().size && rules.none { it.reference in targets }) {

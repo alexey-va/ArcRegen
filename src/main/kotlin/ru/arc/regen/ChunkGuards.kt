@@ -11,6 +11,7 @@ import org.bukkit.Bukkit
 import org.bukkit.Chunk
 import org.bukkit.Material
 import org.bukkit.World
+import org.bukkit.block.Container
 import org.bukkit.entity.AbstractVillager
 import org.bukkit.entity.ArmorStand
 import org.bukkit.entity.Display
@@ -48,6 +49,7 @@ class ChunkGuards(plugin: JavaPlugin) {
 
     fun rejection(
         chunk: Chunk, playerRadius: Int, claimRadius: Int, requireLands: Boolean = false, requireWorldGuard: Boolean = false,
+        allowContainers: Boolean = false,
     ): String? {
         if (!Bukkit.isPrimaryThread()) return "off_thread"
         return protectionRead("chunk_unavailable") {
@@ -62,7 +64,7 @@ class ChunkGuards(plugin: JavaPlugin) {
                 }
             ) return "player_nearby"
             claimRejection(world, x, z, claimRadius, requireLands, requireWorldGuard)?.let { return it }
-            if (hasProtectedTiles(chunk)) return "block_entity"
+            if (hasProtectedTiles(chunk, allowContainers)) return "block_entity"
             if (chunk.entities.any(::protectedEntity)) return "protected_entity"
             null
         }
@@ -81,7 +83,9 @@ class ChunkGuards(plugin: JavaPlugin) {
 internal fun naturalSculk(type: Material) =
     type == Material.SCULK_SENSOR || type == Material.SCULK_CATALYST || type == Material.SCULK_SHRIEKER
 
-internal fun hasProtectedTiles(chunk: Chunk) = chunk.getTileEntities(false).any { !naturalSculk(it.type) }
+internal fun hasProtectedTiles(chunk: Chunk, allowContainers: Boolean = false) = chunk.getTileEntities(false).any {
+    !naturalSculk(it.type) && !(allowContainers && it is Container && ContainerEdits.isContainer(it.type))
+}
 
 internal interface ClaimGuard {
     fun rejection(world: World, x: Int, z: Int, radius: Int, required: Boolean): String?

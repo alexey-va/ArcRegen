@@ -2,15 +2,10 @@ package ru.arc.regen
 
 import org.bukkit.Bukkit
 import org.bukkit.World
-import org.bukkit.block.Block
 import org.bukkit.event.EventHandler
 import org.bukkit.event.EventPriority
 import org.bukkit.event.Listener
-import org.bukkit.event.block.BlockBreakEvent
-import org.bukkit.event.block.BlockPlaceEvent
-import org.bukkit.event.player.PlayerBucketEmptyEvent
-import org.bukkit.event.player.PlayerBucketFillEvent
-import org.bukkit.event.player.PlayerInteractEvent
+import org.bukkit.event.world.WorldLoadEvent
 import org.bukkit.plugin.java.JavaPlugin
 import ru.arc.core.LifecycleTaskScope
 import java.util.concurrent.CompletableFuture
@@ -29,7 +24,7 @@ internal class RegenActivity(
     private val terrain = TerrainSources(plugin, settings.legacyIris)
     private val wilderness = ActivityLedger(plugin.dataPath.resolve("wilderness"))
     private val unclaimed = ActivityLedger(plugin.dataPath.resolve("unclaimed"))
-    val engine = RegenEngine(plugin, tasks, settings, terrain, references, ::forget)
+    val engine = RegenEngine(plugin, tasks, settings, terrain, references, wilderness, ::forget)
     private val early = mutableSetOf<ChunkId>()
     private var nextRelease = false
     private var cancelHint: ((ChunkId) -> Unit)? = null
@@ -41,6 +36,7 @@ internal class RegenActivity(
     fun start(onReady: () -> Unit, onFailure: (Throwable) -> Unit) {
         plugin.server.pluginManager.registerEvents(ReferenceAccess(plugin, settings), plugin)
         plugin.server.pluginManager.registerEvents(this, plugin)
+        plugin.server.pluginManager.registerEvents(PlayerBlockActivity(::activity), plugin)
         val token = tasks.token()
         val activity = wilderness.load().thenCombine(unclaimed.load()) { a, b -> a to b }
         activity.thenCombine(references.read(settings.rules)) { ab, refs -> Triple(ab.first, ab.second, refs) }.whenComplete { saved, error ->
@@ -50,8 +46,6 @@ internal class RegenActivity(
                     references.reopen(saved.third, settings, terrain)
                     wilderness.start(saved.first)
                     unclaimed.start(saved.second)
-                    early.forEach(::forget)
-                    early.clear()
                     if (settings.rules.any { it.unclaim > 0 } && plugin.server.pluginManager.isPluginEnabled("Lands")) {
                         landsListening = protectionRead(false) {
                             val release = LandsUnclaimListener(tasks) { worldId, x, z ->
@@ -59,7 +53,6 @@ internal class RegenActivity(
                                 if (world != null && (settings.rule(world)?.unclaim ?: 0) > 0) {
                                     val id = ChunkId(worldId, x, z)
                                     engine.changed(id)
-                                    wilderness.forget(id)
                                     unclaimed.touch(id, System.currentTimeMillis())
                                 }
                             }
@@ -80,6 +73,14 @@ internal class RegenActivity(
                         tasks.runTimer(settings.interval, settings.interval, ::scan)
                     }
                     fun markReady() {
+                        val now = System.currentTimeMillis()
+                        val monitored = Bukkit.getWorlds().filter { (settings.rule(it)?.inactivity ?: 0) > 0 }
+                        wilderness.watch(monitored.mapTo(mutableSetOf()) { it.uid }, now)
+                        for (id in early) {
+                            unclaimed.forget(id)
+                            if (monitored.any { it.uid == id.world }) wilderness.touch(id, now)
+                        }
+                        early.clear()
                         ready = true
                         onReady()
                     }
@@ -123,7 +124,7 @@ internal class RegenActivity(
     }
 
     private fun scan() {
-        if (engine.busy) return
+        if (!ready || engine.busy || engine.manualPending) return
         val now = System.currentTimeMillis()
         nextRelease = !nextRelease
         for (release in listOf(nextRelease, !nextRelease)) {
@@ -134,7 +135,10 @@ internal class RegenActivity(
                 val rule = settings.rule(world) ?: continue
                 val delay = if (release) rule.unclaim else rule.inactivity
                 if (!due(ledger.last(id), delay, now) || !world.isChunkLoaded(id.x, id.z)) continue
+                if (wilderness.hold(id, rule.inactivity, now) != null) continue
+                if (!release && rule.unclaim > 0 && unclaimed.last(id) != null) continue
                 val reference = findWorld(rule.reference) ?: continue
+                if (!ledger.beginAttempt(id, now)) continue
                 engine.automatic(Selection(id.world, reference.uid, RegenArea.chunk(id.x, id.z)))
                 return
             }
@@ -146,39 +150,30 @@ internal class RegenActivity(
         unclaimed.forget(id)
     }
 
-    private fun activity(block: Block, changed: Boolean = true) {
-        val id = ChunkId(block.world.uid, block.x shr 4, block.z shr 4)
+    @EventHandler(priority = EventPriority.MONITOR)
+    fun loaded(event: WorldLoadEvent) {
+        if (ready && (settings.rule(event.world)?.inactivity ?: 0) > 0) {
+            wilderness.watch(event.world.uid, System.currentTimeMillis())
+        }
+    }
+
+    private fun activity(world: World, x: Int, z: Int) {
+        val id = ChunkId(world.uid, x shr 4, z shr 4)
         engine.changed(id)
         cancelHint?.invoke(id)
-        val rule = settings.rule(block.world) ?: return
+        val rule = settings.rule(world) ?: return
         if (!ready) {
             early.add(id)
             return
         }
-        if (!changed && wilderness.last(id) == null && unclaimed.last(id) == null) return
         unclaimed.forget(id)
-        if (rule.inactivity > 0) wilderness.touch(id, System.currentTimeMillis()) else wilderness.forget(id)
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun place(event: BlockPlaceEvent) = activity(event.blockPlaced)
-
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun destroy(event: BlockBreakEvent) = activity(event.block)
-
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun pour(event: PlayerBucketEmptyEvent) = activity(event.block)
-
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun fill(event: PlayerBucketFillEvent) = activity(event.block)
-
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun use(event: PlayerInteractEvent) {
-        event.clickedBlock?.let { activity(it, changed = false) }
+        if (rule.inactivity > 0) wilderness.touch(id, System.currentTimeMillis())
     }
 
     fun closeAsync(): CompletableFuture<Void> {
+        // Hot unloads can leave live players outside our observation window.
+        val clean = ready && plugin.server.isStopping
         ready = false
-        return CompletableFuture.allOf(engine.closeAsync(), wilderness.closeAsync(), unclaimed.closeAsync(), references.closeAsync())
+        return CompletableFuture.allOf(engine.closeAsync(), wilderness.closeAsync(clean), unclaimed.closeAsync(clean), references.closeAsync())
     }
 }

@@ -48,7 +48,12 @@ class ArcRegenPlugin : JavaPlugin() {
         try {
             saveDefaultConfig()
             // JavaPlugin.reloadConfig swallows parser errors and may silently fall back to unlocked defaults.
-            val settings = RegenSettings.read(YamlConfiguration().apply { load(dataFolder.resolve("config.yml")) })
+            val configured = RegenSettings.read(YamlConfiguration().apply { load(dataFolder.resolve("config.yml")) })
+            val settings = if (configured.rules.any { it.expireContainers } &&
+                !ContainerEdits.supportsExpiry(server.minecraftVersion)) {
+                logger.warning("Container replacement is unverified on ${server.minecraftVersion}. Keeping container protection.")
+                configured.copy(rules = configured.rules.map { it.copy(expireContainers = false) })
+            } else configured
             val state = RegenActivity(this, lifecycle.tasks, settings)
             activity = state
             lifecycle.registerHealth("regeneration") {
@@ -96,7 +101,11 @@ class ArcRegenPlugin : JavaPlugin() {
             "status" -> {
                 val rules = settings.rules.count { it.inactivity > 0 || it.unclaim > 0 }
                 val manual = if (settings.boundOnly) settings.rules.joinToString { it.target } else "доступные миры"
-                reply("Ручной режим — $manual, автоматических правил=$rules, в журнале=${state.tracked}. " + engine.status(owner))
+                val timers = settings.rules.filter { it.inactivity > 0 }.joinToString { rule ->
+                    "${rule.target}=${rule.inactivity / 3_600_000} ч" + if (rule.expireContainers) " с контейнерами" else " без замены контейнеров"
+                }
+                val detail = if (timers.isEmpty()) "" else "Защита после действия — $timers. "
+                reply("Ручной режим — $manual, автоматических правил=$rules, в журнале=${state.tracked}. " + detail + engine.status(owner))
             }
             "prepare" -> {
                 require(args.size == 3) { "/arcregen prepare <мир> <новый_эталон>" }
@@ -138,7 +147,7 @@ class ArcRegenPlugin : JavaPlugin() {
             else -> {
                 listOf("preview", "area", "region").forEach { reply(syntax(it)) }
                 reply("Сначала проверка. Затем /arcregen apply <код> или /arcregen cancel. Ход работы — /arcregen status")
-                reply("Проверить приват без загрузки чанка — /arcregen check <мир> <блок_X> <блок_Z>")
+                reply("Проверить приват и срок защиты без загрузки чанка — /arcregen check <мир> <блок_X> <блок_Z>")
             }
         }
     }
