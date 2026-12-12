@@ -18,10 +18,21 @@ import org.bukkit.generator.ChunkGenerator
 import org.bukkit.plugin.Plugin
 import org.bukkit.plugin.java.JavaPlugin
 import ru.arc.paper.testing.MockBukkitTestRuntime
+import java.util.Optional
 import java.util.UUID
 import kotlin.io.path.createTempDirectory
 
 class TerrainSourcesTest : FunSpec({
+    test("an inline noise preset must match every setting and cannot disguise a different registry key") {
+        data class Settings(val terrain: String, val oreVeins: Boolean)
+        val vanilla = Settings("overworld", true)
+        val direct = Optional.empty<String>()
+        matchesInlineSettings(direct, vanilla.copy(), vanilla) shouldBe true
+        matchesInlineSettings(direct, vanilla.copy(oreVeins = false), vanilla) shouldBe false
+        matchesInlineSettings(direct, vanilla.copy(terrain = "amplified"), vanilla) shouldBe false
+        matchesInlineSettings(Optional.of("custom"), vanilla.copy(), vanilla) shouldBe false
+    }
+
     test("only independent, loaded vanilla worlds with matching generation settings can pair") {
         withTerrain { server, terrain ->
             val target = server.vanilla("world")

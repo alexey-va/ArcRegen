@@ -190,8 +190,23 @@ private fun usesNormalOverworld(world: World): Boolean = protectionRead(false) {
         val key = Class.forName(settings).getField("OVERWORLD").get(null)
         return javaClass.getMethod("stable", key.javaClass).invoke(this, key) == true
     }
-    val generator = world.call("getHandle").call("getChunkSource").call("getGenerator")
-    generator.javaClass.name == "net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator" &&
-        generator.overworld("net.minecraft.world.level.levelgen.NoiseGeneratorSettings") &&
-        generator.call("getBiomeSource").overworld("net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterLists")
+    val handle = world.call("getHandle")
+    val generator = handle.call("getChunkSource").call("getGenerator")
+    if (generator.javaClass.name != "net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator" ||
+        !generator.call("getBiomeSource").overworld("net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterLists")
+    ) return@protectionRead false
+
+    val settings = "net.minecraft.world.level.levelgen.NoiseGeneratorSettings"
+    if (generator.overworld(settings)) return@protectionRead true
+
+    // OreControl can replace the keyed holder with a direct copy at WorldInitEvent.
+    // Compare the entire record with the world's registry, including the ore-vein flag.
+    val holder = generator.call("generatorSettings")
+    val key = Class.forName(settings).getField("OVERWORLD").get(null)
+    val registered = Class.forName("net.minecraft.core.HolderGetter\$Provider")
+        .getMethod("getOrThrow", key.javaClass).invoke(handle.call("registryAccess"), key)
+    matchesInlineSettings(holder.call("unwrapKey") as Optional<*>, holder.call("value"), registered.call("value"))
 }
+
+internal fun matchesInlineSettings(key: Optional<*>, actual: Any, registered: Any): Boolean =
+    key.isEmpty && actual.javaClass === registered.javaClass && actual == registered
