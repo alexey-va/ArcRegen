@@ -2,6 +2,7 @@ package ru.arc.regen
 
 import org.bukkit.Bukkit
 import org.bukkit.Chunk
+import org.bukkit.ChunkSnapshot
 import org.bukkit.Location
 import org.bukkit.World
 import org.bukkit.plugin.java.JavaPlugin
@@ -216,6 +217,7 @@ internal class RegenEngine(
         var digest: String? = null
         private var loading: CompletableFuture<Chunk>? = null
         private var destination: Chunk? = null
+        private var snapshot: ChunkSnapshot? = null
         private var reference: Chunk? = null
         private var comparing: CompletableFuture<Pair<TerrainDiff, String>>? = null
         private var verified = 0
@@ -286,24 +288,21 @@ internal class RegenEngine(
                     }
                     references.validate(target, source)
                     terrain.validate(target, source)
-                    checkBorders()
-                    check(providersReady()) { "block_protection_unavailable" }
-                    guards.claimRejection(target, id.x, id.z, settings.claimRadius, settings.requireLands, settings.requireWorldGuard)
-                        ?.let { error(it) }
-                    if (batch.owner == null) check(target.isChunkLoaded(id.x, id.z)) { "chunk_unavailable" }
-                    loading = target.getChunkAtAsync(id.x, id.z, false)
+                    requestTarget()
                 }
                 destination = loaded(target) ?: return false
                 checkTarget()
+                snapshot = checkNotNull(destination).getChunkSnapshot(false, true, false)
                 loading = source.getChunkAtAsync(id.x, id.z, true)
                 return false
             }
-            val chunk = checkNotNull(destination)
             if (reference == null) {
                 reference = loaded(source) ?: return false
-                checkTarget()
+                loading = null
+                check(source.players.isEmpty()) { "В эталоне есть игроки" }
                 check(!hasProtectedTiles(checkNotNull(reference))) { "reference_block_entity" }
-                val a = chunk.getChunkSnapshot(false, true, false)
+                val a = checkNotNull(snapshot)
+                snapshot = null
                 val b = checkNotNull(reference).getChunkSnapshot(false, true, false)
                 val bottom = target.minHeight
                 val top = target.maxHeight
@@ -324,6 +323,7 @@ internal class RegenEngine(
                 result = diff
             }
             val diff = checkNotNull(result)
+            val chunk = readyTarget() ?: return false
             if (checkedTick != Bukkit.getCurrentTick()) {
                 checkTarget()
                 check(checkNotNull(reference).isLoaded) { "Эталон выгружен" }
@@ -347,11 +347,36 @@ internal class RegenEngine(
             return true
         }
 
+        private fun requestTarget() {
+            checkBorders()
+            check(providersReady()) { "block_protection_unavailable" }
+            guards.claimRejection(target, id.x, id.z, settings.claimRadius, settings.requireLands, settings.requireWorldGuard)
+                ?.let { error(it) }
+            if (batch.owner == null) check(target.isChunkLoaded(id.x, id.z)) { "chunk_unavailable" }
+            loading = target.getChunkAtAsync(id.x, id.z, false)
+        }
+
+        // A non-ticking read may expire while Paper creates the reference or the worker compares
+        // snapshots. Reopen only an existing manual target and recheck all guards before use.
+        private fun readyTarget(): Chunk? {
+            val chunk = checkNotNull(destination)
+            if (loading == null && chunk.isLoaded) return chunk
+            check(batch.owner != null && written == 0) { "chunk_unavailable" }
+            if (loading == null) requestTarget()
+            val fresh = loaded(target) ?: return null
+            loading = null
+            destination = fresh
+            checkedTick = null
+            return fresh
+        }
+
         private fun loaded(world: World): Chunk? {
             val future = checkNotNull(loading)
             if (!queue.await(future)) return null
             val chunk = checkNotNull(future.getNow(null)) { "not_generated" }
-            check(chunk.world === world && chunk.x == id.x && chunk.z == id.z && chunk.isLoaded) { "chunk_unavailable" }
+            check(chunk.world === world && chunk.x == id.x && chunk.z == id.z && chunk.isLoaded) {
+                if (world === source) "reference_unavailable" else "chunk_unavailable"
+            }
             if (world === source) retain(chunk)
             return chunk
         }
@@ -403,7 +428,7 @@ internal class RegenEngine(
             "lands_claim", "worldguard_region", "block_entity", "reference_block_entity",
             "protected_entity", "protected_block", "protected_biome", "player_nearby",
             "activity", "changed_after_preview", "changed_during_work", "outside_border",
-            "not_generated", "chunk_unavailable", "block_change_limit", "biome_change_limit",
+            "not_generated", "chunk_unavailable", "reference_unavailable", "block_change_limit", "biome_change_limit",
         )
     }
 }

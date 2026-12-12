@@ -21,7 +21,7 @@ ArcRegen восстанавливает блоки и биомы в отдель
 
 ## Первый запуск
 
-Нужны Java 25 и ArcCore. Для ванильной генерации проверены Purpur 1.21.11 build 2568 и ArcCore 0.1.31. Для Iris проверены Paper 26.3 build 273, ArcCore 0.1.32 и [Iris 4.3.8](https://github.com/VolmitSoftware/Iris/releases/tag/4.3.8-hotfix-26.1.2-26.3) с [Overworld 4022](https://github.com/IrisDimensions/overworld/releases/tag/4022). Скопируйте `build/libs/ArcRegen-0.2.1.jar` в `plugins`. Команды доступны консоли и игрокам с `arcregen.admin` (по умолчанию операторам). Для режима только из консоли включите `console-only`.
+Нужны Java 25 и ArcCore. Для ванильной генерации проверены Purpur 1.21.11 build 2568 и ArcCore 0.1.31. Для Iris проверены Paper 26.3 build 273, ArcCore 0.1.32 и [Iris 4.3.8](https://github.com/VolmitSoftware/Iris/releases/tag/4.3.8-hotfix-26.1.2-26.3) с [Overworld 4022](https://github.com/IrisDimensions/overworld/releases/tag/4022). Скопируйте `build/libs/ArcRegen-0.2.2.jar` в `plugins`. Команды доступны консоли и игрокам с `arcregen.admin` (по умолчанию операторам). Для режима только из консоли включите `console-only`.
 
 Пример `plugins/ArcRegen/config.yml` для одного обычного мира с обязательной проверкой Lands. Имя нового эталона должно быть свободно.
 
