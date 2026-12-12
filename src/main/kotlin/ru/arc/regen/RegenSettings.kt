@@ -15,6 +15,12 @@ data class RegenSettings(
     val maxBiomes: Int,
     val tickNanos: Long,
     val legacyIris: Boolean,
+    val boundOnly: Boolean,
+    val consoleOnly: Boolean,
+    val managedVanilla: Boolean,
+    val requireLands: Boolean,
+    val requireWorldGuard: Boolean,
+    val blockProviders: Set<String>,
 ) {
     fun rule(world: World) = rules.singleOrNull { it.target == world.name || it.target == world.key.toString() }
 
@@ -25,7 +31,14 @@ data class RegenSettings(
                 require(value is Int && value in range) { "Invalid $name" }
                 return value
             }
-            val entries = config.getList("worlds") ?: error("worlds must be a list")
+            fun flag(name: String): Boolean = config.get(name, false) as? Boolean ?: error("Invalid $name")
+            val providers = config.get("required-block-providers", emptyList<String>()) as? List<*>
+                ?: error("required-block-providers must be a list")
+            val required = providers.map {
+                require(it is String && it.isNotBlank()) { "Invalid protection provider" }
+                it
+            }.toSet()
+            val entries = config.get("worlds") as? List<*> ?: error("worlds must be a list")
             val rules = entries.map { row ->
                 require(row is Map<*, *>) { "Invalid world rule" }
                 fun name(key: String) = (row[key] as? String)?.takeIf { it.isNotBlank() } ?: error("Missing $key")
@@ -40,10 +53,17 @@ data class RegenSettings(
             require(targets.size == targets.distinct().size && rules.none { it.reference in targets }) {
                 "Duplicate target or writable reference world"
             }
+            val managed = flag("managed-vanilla")
+            if (managed) {
+                require(rules.size == 1 && rules.single().reference.matches(Regex("[a-z0-9][a-z0-9_-]{0,47}"))) {
+                    "Managed vanilla needs exactly one target and a simple reference name"
+                }
+            }
             return RegenSettings(rules, number("player-radius", 2, 0..32), number("claim-radius", 2, 0..8),
                 number("queue-interval-ticks", 40, 20..72000).toLong(), number("max-block-changes", 8192, 1..65536),
                 number("max-biome-changes", 64, 0..4096), number("tick-budget-ms", 2, 1..10) * 1_000_000L,
-                config.getBoolean("allow-legacy-iris", false))
+                flag("allow-legacy-iris"), flag("bound-worlds-only") || managed, flag("console-only"),
+                managed, flag("require-lands"), flag("require-worldguard"), required)
         }
     }
 }

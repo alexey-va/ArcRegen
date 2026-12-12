@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "ru.ruscrafting"
-version = "0.1.0"
+version = "0.2.0"
 description = "Regenerate inactive wilderness chunks using the original terrain generator"
 
 repositories {
@@ -30,6 +30,7 @@ dependencies {
     compileOnly("com.sk89q.worldedit:worldedit-bukkit:7.3.18")
     testImplementation("io.kotest:kotest-runner-junit5:6.0.7")
     testImplementation("io.kotest:kotest-assertions-core:6.0.7")
+    testImplementation("com.github.angeschossen:LandsAPI:7.25.4")
     testImplementation("io.mockk:mockk:1.14.7")
     testImplementation("ru.ruscrafting.arc:arc-core-paper-testing:2.7.91")
     testImplementation("ru.ruscrafting.arc:arc-core-paper-api:2.7.91")

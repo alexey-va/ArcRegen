@@ -34,10 +34,54 @@ class RegenTest : FunSpec({
         )) shouldThrow<IllegalArgumentException> { config(invalid) }
     }
 
+    test("a native region is exactly 32 by 32 chunks, including entirely negative ones") {
+        val world = UUID.randomUUID()
+        val region = RegenArea.region(-1, 2)
+        region.count shouldBe 1024
+        region.label shouldBe "X=-512..-1 Z=1024..1535"
+        region.chunk(world, 0) shouldBe ChunkId(world, -32, 64)
+        region.chunk(world, 1023) shouldBe ChunkId(world, -1, 95)
+        (0 until region.count).map { region.chunk(world, it) }.toSet().size shouldBe 1024
+        for (invalid in listOf(Int.MIN_VALUE, Int.MAX_VALUE)) {
+            shouldThrow<IllegalArgumentException> { RegenArea.region(invalid, 0) }
+            shouldThrow<IllegalArgumentException> { RegenArea.chunk(0, invalid) }
+        }
+        shouldThrow<IllegalArgumentException> { RegenArea.area(-1, 0, 511, 511) }
+        shouldThrow<IllegalArgumentException> { RegenArea.area(-29999000, -29999000, 29999000, 29999000) }
+    }
+
+    test("reverse the corners, floor negative columns and keep every outside block and partial biome cell") {
+        val world = UUID.randomUUID()
+        val area = RegenArea.area(31, 7, -1, 7)
+        area.count shouldBe 3
+        area.clip(area.chunk(world, 0)) shouldBe Clip(15, 7, 15, 7)
+        area.clip(area.chunk(world, 2)) shouldBe Clip(0, 7, 15, 7)
+        val pair = Selection(world, UUID.randomUUID(), area)
+        val first = area.chunk(world, 0)
+        val second = area.chunk(world, 1)
+        val proof = Preview(pair, mapOf(first to "first", second to "second"), "console", 0, "test")
+        proof.touch(first.copy(world = pair.source))
+        proof.invalidated(first) shouldBe true
+        proof.invalidated(second) shouldBe false
+        proof.valid("console", "test", TimeUnit.MINUTES.toNanos(9)) shouldBe true
+        proof.valid("console", "test", TimeUnit.MINUTES.toNanos(10)) shouldBe false
+    }
+
+    test("managed mode requires a bound world and protection settings must be correctly typed") {
+        val managed = config("worlds: [{target: vanilla, reference: ref}]\nmanaged-vanilla: true\nrequire-lands: true\nrequired-block-providers: [Cities]")
+        managed.boundOnly shouldBe true
+        managed.requireLands shouldBe true
+        managed.blockProviders shouldBe setOf("Cities")
+        shouldThrow<IllegalArgumentException> { config("worlds: []\nmanaged-vanilla: true") }
+        shouldThrow<IllegalStateException> { config("worlds: []\nrequire-lands: 'true'") }
+        shouldThrow<IllegalStateException> { config("worlds: false") }
+        shouldThrow<IllegalArgumentException> { config("worlds: []\nrequired-block-providers: [true]") }
+    }
+
     test("one proof identifies both chunks and belongs only to its creator for two minutes") {
         val id = ChunkId(UUID.randomUUID(), -2, 1)
-        val pair = Selection(id, UUID.randomUUID())
-        val proof = Preview(pair, TerrainDiff(emptyList(), emptyList()), "owner", 1, "token")
+        val pair = Selection(id.world, UUID.randomUUID(), RegenArea.chunk(id.x, id.z))
+        val proof = Preview(pair, mapOf(id to "snapshot"), "owner", 1, "token")
         proof.valid("owner", "token", 1) shouldBe true
         proof.valid("other", "token", 1) shouldBe false
         proof.valid("owner", "other", 1) shouldBe false
@@ -80,6 +124,11 @@ class RegenTest : FunSpec({
             diff.blocks shouldBe listOf(Change(0, -4, 0, marker, stone), Change(15, -1, 15, marker, stone))
             diff.biomes shouldBe listOf(Change(8, -4, 4, Biome.DESERT, Biome.PLAINS))
             TerrainDiff.compare(b, b, -4, 0, config()).size shouldBe 0
+            TerrainDiff.compare(a, b, -4, 0, config(), Clip(0, 0, 0, 0)).blocks shouldBe diff.blocks.take(1)
+            TerrainDiff.compare(a, b, -4, 0, config(), Clip(8, 4, 10, 7)).size shouldBe 0
+            TerrainDiff.compare(a, b, -4, 0, config(), Clip(8, 4, 11, 7)).biomes shouldBe diff.biomes
+            (diff.digest() == diff.copy(blocks = diff.blocks.reversed()).digest()) shouldBe false
+            (diff.digest() == TerrainDiff.compare(b, a, -4, 0, config()).digest()) shouldBe false
             shouldThrow<IllegalStateException> {
                 TerrainDiff.compare(a, b, -4, 0, config().copy(maxBlocks = 1))
             }.message shouldBe "block_change_limit"

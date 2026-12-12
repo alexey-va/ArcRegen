@@ -13,6 +13,7 @@ import org.bukkit.World
 import org.bukkit.WorldCreator
 import org.bukkit.WorldType
 import org.bukkit.configuration.file.YamlConfiguration
+import org.bukkit.generator.BlockPopulator
 import org.bukkit.generator.ChunkGenerator
 import org.bukkit.plugin.Plugin
 import org.bukkit.plugin.java.JavaPlugin
@@ -27,6 +28,13 @@ class TerrainSourcesTest : FunSpec({
             val reference = server.vanilla("reference")
             terrain.kind(target) shouldBe "vanilla"
             terrain.validate(target, reference)
+            every { reference.players } returns mutableListOf(mockk())
+            shouldThrow<IllegalStateException> { terrain.validate(target, reference) }
+            every { reference.players } returns mutableListOf()
+            val populator = mockk<BlockPopulator>()
+            every { target.populators } returns mutableListOf(populator)
+            shouldThrow<IllegalArgumentException> { terrain.kind(target) }
+            every { target.populators } returns mutableListOf()
             val host = mockk<JavaPlugin>()
             every { host.server } returns server
             val amplified = TerrainSources(host, ordinary = { it !== reference })
@@ -103,13 +111,18 @@ class TerrainSourcesTest : FunSpec({
                 val occupied = root.resolve("reference")
                 occupied.mkdir() shouldBe true
                 every { server.worldContainer } returns root
-                every { server.getWorld(NamespacedKey.minecraft("reference")) } returns null
-                every { server.getWorld("reference") } returns null
+                every { reference.worldPath } returns occupied.toPath()
+                var created = false
+                every { server.getWorld(NamespacedKey.minecraft("reference")) } answers { if (created) reference else null }
+                every { server.getWorld("reference") } answers { if (created) reference else null }
                 shouldThrow<IllegalArgumentException> { terrain.prepare(target, "reference") }
                 verify(exactly = 0) { server.createWorld(any()) }
                 occupied.delete() shouldBe true
                 val creator = slot<WorldCreator>()
-                every { server.createWorld(capture(creator)) } returns reference
+                every { server.createWorld(capture(creator)) } answers {
+                    created = true
+                    reference
+                }
                 terrain.prepare(target, "reference")
                 creator.captured.seed() shouldBe target.seed
                 creator.captured.type() shouldBe WorldType.NORMAL
@@ -122,7 +135,7 @@ class TerrainSourcesTest : FunSpec({
     }
 })
 
-private fun withTerrain(run: (Server, TerrainSources) -> Unit) {
+internal fun withTerrain(run: (Server, TerrainSources) -> Unit) {
     MockBukkitTestRuntime.open().use {
         val server = mockk<Server>()
         val plugin = mockk<JavaPlugin>()
@@ -133,7 +146,7 @@ private fun withTerrain(run: (Server, TerrainSources) -> Unit) {
     }
 }
 
-private fun Server.vanilla(name: String): World {
+internal fun Server.vanilla(name: String): World {
     val world = mockk<World>()
     val id = UUID.randomUUID()
     every { world.uid } returns id
@@ -144,6 +157,7 @@ private fun Server.vanilla(name: String): World {
     every { world.maxHeight } returns 320
     every { world.canGenerateStructures() } returns true
     every { world.generator } returns null
+    every { world.players } returns mutableListOf()
     every { world.biomeProvider } returns null
     every { world.populators } returns mutableListOf()
     every { world.environment } returns World.Environment.NORMAL

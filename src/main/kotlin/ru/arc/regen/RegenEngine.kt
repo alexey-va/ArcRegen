@@ -8,30 +8,14 @@ import org.bukkit.plugin.java.JavaPlugin
 import ru.arc.core.BoundedAsyncExecutor
 import ru.arc.core.BudgetedTaskQueue
 import ru.arc.core.LifecycleTaskScope
+import ru.arc.paper.api.ArcBlockProtectionService
 import ru.arc.paper.chunk.PaperChunkTicketAcquireResult
 import ru.arc.paper.chunk.PaperChunkTicketLease
 import ru.arc.paper.chunk.PaperChunkTicketRegistry
-import java.util.UUID
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.TimeUnit
 import java.util.logging.Level
 
-internal data class Selection(val target: ChunkId, val source: UUID) {
-    fun contains(id: ChunkId) = id.x == target.x && id.z == target.z && (id.world == target.world || id.world == source)
-}
-
-internal data class Preview(
-    val selection: Selection,
-    val diff: TerrainDiff,
-    val owner: String,
-    val created: Long = System.nanoTime(),
-    val token: String = UUID.randomUUID().toString().take(12),
-) {
-    fun valid(sender: String, value: String, now: Long = System.nanoTime()) =
-        owner == sender && token == value && now - created in 0 until TimeUnit.MINUTES.toNanos(2)
-}
-
-/** One operation at a time. Every step except comparing the two snapshots runs on Paper's primary thread. */
+/** A batch owns one active chunk, including during cancellation and compensation. */
 internal class RegenEngine(
     private val plugin: JavaPlugin,
     private val scope: LifecycleTaskScope,
@@ -44,116 +28,220 @@ internal class RegenEngine(
     private val tickets = PaperChunkTicketRegistry(plugin)
     private val worker = BoundedAsyncExecutor("arcregen-compare", capacity = 1)
     private val queue = BudgetedTaskQueue(scope, maximumSteps = 256, maximumNanos = settings.tickNanos, maximumPending = 1)
-    private var active: Job? = null
+    private var active: Batch? = null
     private var pending: Preview? = null
     private var closed = false
     val busy get() = active != null
-    var last = "—"
-        private set
+    private var last = "—"
 
     fun changed(id: ChunkId) {
-        if (pending?.selection?.contains(id) == true) pending = null
-        active?.takeIf { it.selection.contains(id) }?.interrupted = true
+        pending?.touch(id)
+        active?.let { batch ->
+            if (batch.selection.contains(id)) {
+                val target = id.copy(world = batch.selection.target)
+                batch.touched.add(target)
+                batch.current?.takeIf { it.id == target }?.interrupted = true
+            }
+        }
     }
 
-    fun preview(selection: Selection, owner: String, reply: (String) -> Unit) {
-        start(Job(selection, owner, null), reply)
+    fun status(owner: String): String {
+        active?.let { return it.summary(if (it.cancelled) "Остановка" else it.mode) }
+        val proof = pending?.takeIf { it.valid(owner, it.token) }
+        return "Последнее задание — $last" + (proof?.let { ". /arcregen apply ${it.token}" } ?: "")
     }
+
+    fun preview(selection: Selection, owner: String, reply: (String) -> Unit) =
+        start(Batch(selection, owner, null, reply))
 
     fun apply(owner: String, token: String, reply: (String) -> Unit) {
-        val proof = checkNotNull(pending?.takeIf { it.valid(owner, token) }) { "Сделайте новый preview" }
-        start(Job(proof.selection, owner, proof), reply)
+        val proof = checkNotNull(pending?.takeIf { it.valid(owner, token) }) { "Нужен действующий код вашей проверки" }
+        start(Batch(proof.selection, owner, proof, reply))
+    }
+
+    fun cancel(owner: String): String {
+        val batch = active
+        if (batch == null) {
+            check(pending?.owner == owner || owner == "console") { "Нет вашей проверки" }
+            checkNotNull(pending) { "Нет активного задания" }
+            pending = null
+            return "Подтверждение отменено"
+        }
+        check(batch.owner == owner || owner == "console") { "Задание другого отправителя" }
+        batch.cancelled = true
+        batch.current?.interrupt()
+        return "Остановка запрошена. Завершённые чанки сохраняются."
     }
 
     fun automatic(selection: Selection) {
-        start(Job(selection, null, null)) { message ->
-            if (message.startsWith("Готово") || message.contains("записано=")) plugin.logger.info(message)
-        }
+        start(Batch(selection, null, null) { message ->
+            if (message.startsWith("Готово") || message.startsWith("Ошибка")) plugin.logger.info(message)
+        })
     }
 
-    private fun start(job: Job, reply: (String) -> Unit) {
-        check(!closed && !busy) { "Выполняется другое задание" }
-        if (job.owner != null || pending?.selection?.target == job.selection.target) pending = null
-        active = job
-        val work = queue.submit({ !closed && active === job }, job::step)
-        work.whenComplete { _, queueFailure ->
-            val failure = queueFailure ?: job.stopped
-            fun finish() {
-                if (active !== job) return
-                active = null
-                job.leases.asReversed().forEach { lease ->
-                    runCatching { lease.close() }.onFailure { plugin.logger.log(Level.WARNING, "Ticket release failed", it) }
+    private fun start(batch: Batch) {
+        check(!closed && !busy) { "Выполняется другое задание. /arcregen status" }
+        if (batch.owner != null) pending = null
+        active = batch
+        if (batch.total > 1) batch.reply(batch.summary(batch.mode) + ". /arcregen status, /arcregen cancel")
+        batch.next()
+    }
+
+    fun checkClaims(world: World, id: ChunkId): String {
+        val reason = guards.claimRejection(world, id.x, id.z, settings.claimRadius, settings.requireLands, settings.requireWorldGuard)
+        val providers = if (providersReady()) "готовы" else "недоступны"
+        return "${world.name} чанк ${id.x} ${id.z}, приваты — ${reason ?: "препятствий не найдено"}, " +
+            "радиус Lands=${settings.claimRadius}, защиты блоков — $providers. Остальные проверки выполняет preview."
+    }
+
+    private fun providersReady(): Boolean {
+        if (settings.blockProviders.isEmpty()) return true
+        val services = plugin.server.servicesManager.getRegistrations(ArcBlockProtectionService::class.java)
+        return settings.blockProviders.all { name -> services.any { it.plugin.name == name && it.plugin.isEnabled } }
+    }
+
+    private inner class Batch(
+        val selection: Selection, val owner: String?, val proof: Preview?, val reply: (String) -> Unit,
+    ) {
+        val previewOnly = owner != null && proof == null
+        val mode = if (previewOnly) "Проверка" else "Восстановление"
+        val target = checkNotNull(Bukkit.getWorld(selection.target)) { "Целевой мир не загружен" }
+        val source = checkNotNull(Bukkit.getWorld(selection.source)) { "Эталон не загружен" }
+        private val keys = proof?.approved?.keys?.toList()
+        val total = keys?.size ?: selection.area.count
+        private val approved = linkedMapOf<ChunkId, String>()
+        val touched = mutableSetOf<ChunkId>()
+        private val skips = linkedMapOf<String, Int>()
+        var current: Job? = null
+        var cancelled = false
+        private var done = 0
+        private var affected = 0
+        private var blocks = 0
+        private var biomes = 0
+
+        fun summary(state: String): String {
+            val reasons = if (skips.isEmpty()) "" else skips.entries.joinToString(", ", " (", ")") { "${it.key}=${it.value}" }
+            return "$state ${target.name} ${selection.area.label}, проверено=$done/$total, " +
+                "чанков с изменениями=$affected, блоков=$blocks, ячеек биомов=$biomes, пропущено=${skips.values.sum()}$reasons"
+        }
+
+        fun next() {
+            if (closed || active !== this) return
+            if (cancelled || done == total) return finish()
+            val id = keys?.get(done) ?: selection.area.chunk(selection.target, done)
+            val job = Job(this, id)
+            current = job
+            job.run { failure ->
+                current = null
+                if (closed || active !== this) return@run
+                done++
+                val diff = job.result
+                val code = failure?.message
+                if (job.written > job.reverted && failure != null) {
+                    return@run finish("Частичная запись ${id.x} ${id.z}, записано=${job.written}, отменено=${job.reverted}")
                 }
-                if (closed) return
-                val id = job.selection.target
-                val where = "${Bukkit.getWorld(id.world)?.key} ${id.x} ${id.z}"
-                last = if (failure != null) {
-                    if (failure !is IllegalArgumentException && failure !is IllegalStateException || failure.cause != null) {
-                        plugin.logger.log(Level.WARNING, "Regeneration stopped at $where", failure)
-                    }
-                    val progress = if (job.written > 0) ", записано=${job.written}, отменено=${job.reverted}" else ""
-                    if (job.written > job.reverted) plugin.logger.warning("Partial restore at $where$progress")
-                    "Остановлено $where, ${failure.message ?: failure.javaClass.simpleName}$progress"
-                } else {
-                    val diff = checkNotNull(job.result)
-                    val summary = "$where, блоков=${diff.blocks.size}, ячеек биомов=${diff.biomes.size}"
-                    when {
-                        job.previewOnly && diff.size > 0 -> {
-                            val proof = Preview(job.selection, diff, checkNotNull(job.owner))
-                            pending = proof
-                            "Проверка $summary. Подтвердить за 2 мин — /arcregen apply ${proof.token}"
+                when {
+                    cancelled -> return@run finish()
+                    failure != null && code in SKIPS -> skip(checkNotNull(code))
+                    failure != null -> {
+                        if (failure.cause != null || failure !is IllegalStateException && failure !is IllegalArgumentException) {
+                            plugin.logger.log(Level.WARNING, "Regeneration stopped at $id", failure)
                         }
-                        job.previewOnly -> "Изменений нет. $summary"
-                        else -> {
+                        return@run finish("${id.x} ${id.z} — ${code ?: failure.javaClass.simpleName}")
+                    }
+                    diff == null -> return@run finish("Нет результата сравнения")
+                    else -> {
+                        if (!previewOnly) {
                             restored(id)
-                            "Готово $summary"
+                            pending?.touch(id)
+                        }
+                        if (diff.size == 0) skip("unchanged")
+                        else {
+                            if (previewOnly) approved[id] = checkNotNull(job.digest)
+                            affected++
+                            blocks += diff.blocks.size
+                            biomes += diff.biomes.size
                         }
                     }
                 }
-                reply(last)
-            }
-            if (Bukkit.isPrimaryThread()) finish() else scope.runSync { finish() }
-        }
-        // A missing generator callback must not pin a target indefinitely.
-        val timeout = scope.runLater(2400L) {
-            if (active === job) {
-                if (job.written == 0) work.cancel(false) else job.interrupted = true
+                if (done == total) finish() else scope.runLater(1L, ::next)
             }
         }
-        work.whenComplete { _, _ -> timeout?.cancel() }
+
+        private fun skip(code: String) { skips[code] = (skips[code] ?: 0) + 1 }
+
+        private fun finish(failure: String? = null) {
+            active = null
+            val state = when {
+                failure != null -> "Ошибка ($failure)"
+                cancelled -> "Отменено"
+                previewOnly -> "Проверка завершена"
+                else -> "Готово"
+            }
+            last = summary(state)
+            if (failure != null && owner != null) plugin.logger.warning(last)
+            if (previewOnly && failure == null && !cancelled && approved.isNotEmpty()) {
+                val next = Preview(selection, approved, checkNotNull(owner))
+                touched.forEach(next::touch)
+                pending = next
+                reply("$last. Подтвердить за ${next.minutes} мин — /arcregen apply ${next.token}")
+            } else reply(last)
+        }
     }
 
     fun closeAsync(): CompletableFuture<Unit> {
         closed = true
         pending = null
-        active?.takeIf { it.written > it.reverted }?.let {
-            plugin.logger.warning("Server stopping during restore of ${it.selection.target}, pending changes=${it.written - it.reverted}")
+        active?.current?.let {
+            if (it.written > it.reverted) plugin.logger.warning("Server stopping during restore of ${it.id}, pending changes=${it.written - it.reverted}")
         }
         queue.close()
+        active = null
         tickets.close()
         return worker.closeAsync()
     }
 
-    private inner class Job(val selection: Selection, val owner: String?, val proof: Preview?) {
-        val previewOnly = owner != null && proof == null
-        val leases = mutableListOf<PaperChunkTicketLease>()
+    private inner class Job(val batch: Batch, val id: ChunkId) {
+        private val target = batch.target
+        private val source = batch.source
+        private val clip = batch.selection.area.clip(id)
+        private val leases = mutableListOf<PaperChunkTicketLease>()
+        private var work: CompletableFuture<Unit>? = null
         var interrupted = false
         var written = 0
         var reverted = 0
-        var stopped: Throwable? = null
+        private var stopped: Throwable? = null
         private var undoIndex = -1
         var result: TerrainDiff? = null
-        private val id = selection.target
-        private val target = checkNotNull(Bukkit.getWorld(id.world)) { "Целевой мир не загружен" }
-        private val source = checkNotNull(Bukkit.getWorld(selection.source)) { "Эталон не загружен" }
+        var digest: String? = null
         private var loading: CompletableFuture<Chunk>? = null
         private var destination: Chunk? = null
         private var reference: Chunk? = null
-        private var comparing: CompletableFuture<TerrainDiff>? = null
+        private var comparing: CompletableFuture<Pair<TerrainDiff, String>>? = null
         private var verified = 0
         private var checkedTick: Int? = null
 
-        fun step(): Boolean {
+        fun interrupt() {
+            interrupted = true
+            if (written == 0) work?.cancel(false)
+        }
+
+        fun run(finish: (Throwable?) -> Unit) {
+            val future = queue.submit({ !closed && active === batch }, ::step)
+            work = future
+            val timeout = scope.runLater(2400L, ::interrupt)
+            future.whenComplete { _, failure ->
+                fun complete() {
+                    timeout?.cancel()
+                    leases.asReversed().forEach { lease ->
+                        runCatching { lease.close() }.onFailure { plugin.logger.log(Level.WARNING, "Ticket release failed", it) }
+                    }
+                    finish(failure ?: stopped)
+                }
+                if (Bukkit.isPrimaryThread()) complete() else scope.runSync { complete() }
+            }
+        }
+        private fun step(): Boolean {
             if (stopped != null) return undoStep()
             return try {
                 forwardStep()
@@ -170,7 +258,8 @@ internal class RegenEngine(
         private fun undoStep(): Boolean {
             val chunk = checkNotNull(destination)
             if (checkedTick != Bukkit.getCurrentTick()) {
-                if (Bukkit.getWorld(id.world) !== target || guards.rejection(chunk, 0, settings.claimRadius) != null) return true
+                if (Bukkit.getWorld(id.world) !== target || !providersReady() ||
+                    guards.rejection(chunk, 0, settings.claimRadius, settings.requireLands, settings.requireWorldGuard) != null) return true
                 checkedTick = Bukkit.getCurrentTick()
             }
             val diff = checkNotNull(result)
@@ -184,18 +273,24 @@ internal class RegenEngine(
         }
 
         private fun forwardStep(): Boolean {
-            check(!interrupted) { "Обнаружена активность игрока" }
-            check(Bukkit.getWorld(id.world) === target && Bukkit.getWorld(selection.source) === source) { "Мир выгружен" }
+            check(!interrupted && id !in batch.touched && batch.proof?.invalidated(id) != true) { "activity" }
+            check(Bukkit.getWorld(id.world) === target && Bukkit.getWorld(batch.selection.source) === source) { "Мир выгружен" }
             if (destination == null) {
                 if (loading == null) {
-                    check(id.x in -1874998..1874998 && id.z in -1874998..1874998) { "Координаты вне мира" }
-                    check(settings.rule(source) == null && settings.rules.none { it.reference == target.name || it.reference == target.key.toString() }) {
+                    if (settings.boundOnly) {
+                        val rule = checkNotNull(settings.rule(target)) { "Мир отсутствует в списке разрешённых" }
+                        check(source.matchesWorld(rule.reference)) { "Неверный эталон" }
+                    }
+                    check(settings.rules.none { source.matchesWorld(it.target) || target.matchesWorld(it.reference) }) {
                         "Запись в эталон запрещена"
                     }
                     references.validate(target, source)
                     terrain.validate(target, source)
                     checkBorders()
-                    if (owner == null) check(target.isChunkLoaded(id.x, id.z)) { "chunk_unavailable" }
+                    check(providersReady()) { "block_protection_unavailable" }
+                    guards.claimRejection(target, id.x, id.z, settings.claimRadius, settings.requireLands, settings.requireWorldGuard)
+                        ?.let { error(it) }
+                    if (batch.owner == null) check(target.isChunkLoaded(id.x, id.z)) { "chunk_unavailable" }
                     loading = target.getChunkAtAsync(id.x, id.z, false)
                 }
                 destination = loaded(target) ?: return false
@@ -212,14 +307,19 @@ internal class RegenEngine(
                 val b = checkNotNull(reference).getChunkSnapshot(false, true, false)
                 val bottom = target.minHeight
                 val top = target.maxHeight
-                comparing = worker.submit { TerrainDiff.compare(a, b, bottom, top, settings) }
+                val window = clip
+                comparing = worker.submit {
+                    val diff = TerrainDiff.compare(a, b, bottom, top, settings, window)
+                    diff to diff.digest()
+                }
                 return false
             }
             if (result == null) {
                 val future = checkNotNull(comparing)
                 if (!queue.await(future)) return false
-                val diff = checkNotNull(future.getNow(null))
-                check(proof == null || proof.diff == diff) { "Чанк изменился. Повторите preview" }
+                val (diff, fingerprint) = checkNotNull(future.getNow(null))
+                digest = fingerprint
+                check(batch.proof == null || batch.proof.approved[id] == fingerprint) { "changed_after_preview" }
                 terrain.validate(target, source)
                 result = diff
             }
@@ -233,7 +333,13 @@ internal class RegenEngine(
                 process(chunk, diff, verified++, false)
                 return false
             }
-            if (previewOnly || diff.size == 0) return true
+            if (batch.previewOnly || diff.size == 0) return true
+            // A Bukkit plugin ticket promotes a chunk to entity-ticking and can generate neighbours.
+            // Only pin the target when the verified changes are actually going to be written.
+            if (written == 0) {
+                retain(chunk)
+                checkTarget()
+            }
             process(chunk, diff, written, true)
             written++
             if (written != diff.size) return false
@@ -244,19 +350,23 @@ internal class RegenEngine(
         private fun loaded(world: World): Chunk? {
             val future = checkNotNull(loading)
             if (!queue.await(future)) return null
-            val chunk = checkNotNull(future.getNow(null)) { "Чанк не сгенерирован" }
+            val chunk = checkNotNull(future.getNow(null)) { "not_generated" }
             check(chunk.world === world && chunk.x == id.x && chunk.z == id.z && chunk.isLoaded) { "chunk_unavailable" }
+            if (world === source) retain(chunk)
+            return chunk
+        }
+
+        private fun retain(chunk: Chunk) {
             val acquired = tickets.acquire(chunk)
             check(acquired is PaperChunkTicketAcquireResult.Acquired) { "Не удалось удержать чанк" }
             leases.add(acquired.lease)
-            return chunk
         }
 
         private fun checkBorders() {
             for (world in listOf(target, source)) {
                 val border = world.worldBorder
                 for (offset in listOf(0.5, 15.5)) {
-                    check(border.isInside(Location(world, id.x * 16 + offset, 0.0, id.z * 16 + offset))) { "За границей мира" }
+                    check(border.isInside(Location(world, id.x * 16 + offset, 0.0, id.z * 16 + offset))) { "outside_border" }
                 }
             }
         }
@@ -264,25 +374,36 @@ internal class RegenEngine(
         private fun checkTarget() {
             checkBorders()
             check(source.players.isEmpty()) { "В эталоне есть игроки" }
-            guards.rejection(checkNotNull(destination), settings.playerRadius, settings.claimRadius)?.let { error(it) }
+            check(providersReady()) { "block_protection_unavailable" }
+            guards.rejection(checkNotNull(destination), settings.playerRadius, settings.claimRadius, settings.requireLands,
+                settings.requireWorldGuard)?.let { error(it) }
         }
 
         private fun process(chunk: Chunk, diff: TerrainDiff, index: Int, write: Boolean, undo: Boolean = false) {
             if (index < diff.blocks.size) {
                 val change = diff.blocks[index].direction(undo)
                 val block = chunk.getBlock(change.x, change.y, change.z)
-                check(block.blockData == change.before) { "Блок изменился" }
+                check(block.blockData == change.before) { "changed_during_work" }
                 check(!guards.isProtected(target, block.x, block.y, block.z)) { "protected_block" }
                 if (write) block.setBlockData(change.after, false)
             } else {
                 val change = diff.biomes[index - diff.blocks.size].direction(undo)
                 val block = chunk.getBlock(change.x, change.y, change.z)
-                check(block.biome.key == change.before.key) { "Биом изменился" }
+                check(block.biome.key == change.before.key) { "changed_during_work" }
                 for (x in block.x..block.x + 3) for (y in block.y..block.y + 3) for (z in block.z..block.z + 3) {
                     check(!guards.isProtected(target, x, y, z)) { "protected_biome" }
                 }
                 if (write) block.biome = change.after
             }
         }
+    }
+
+    private companion object {
+        val SKIPS = setOf(
+            "lands_claim", "worldguard_region", "block_entity", "reference_block_entity",
+            "protected_entity", "protected_block", "protected_biome", "player_nearby",
+            "activity", "changed_after_preview", "changed_during_work", "outside_border",
+            "not_generated", "chunk_unavailable", "block_change_limit", "biome_change_limit",
+        )
     }
 }

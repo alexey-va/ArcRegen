@@ -5,6 +5,9 @@ import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import me.angeschossen.lands.api.LandsIntegration
+import me.angeschossen.lands.api.land.Land
+import me.angeschossen.lands.api.land.LandWorld
 import org.bukkit.Chunk
 import org.bukkit.Location
 import org.bukkit.Material
@@ -16,6 +19,11 @@ import org.bukkit.entity.ItemFrame
 import org.bukkit.entity.Player
 import org.bukkit.entity.Tameable
 import org.bukkit.entity.Vehicle
+import org.bukkit.event.EventHandler
+import org.bukkit.event.HandlerList
+import org.bukkit.event.Listener
+import org.bukkit.event.block.BlockBreakEvent
+import org.bukkit.event.block.BlockPlaceEvent
 import org.bukkit.plugin.ServicePriority
 import ru.arc.paper.api.ArcBlockProtectionService
 import ru.arc.paper.testing.MockBukkitTestRuntime
@@ -35,6 +43,72 @@ class ChunkGuardsTest : FunSpec({
             guards.rejection(chunk, 0, 0) shouldBe "worldguard_unavailable"
             paper.createSimplePlugin("Lands")
             guards.rejection(chunk, 0, 0) shouldBe "lands_unavailable"
+        }
+    }
+
+    test("required providers are checked before block and entity data are read") {
+        guardScenario { _, chunk, world, guards ->
+            guards.claimRejection(world, -1, 0, 0) shouldBe null
+            guards.claimRejection(world, -1, 0, 0, requireLands = true) shouldBe "lands_unavailable"
+            guards.claimRejection(world, -1, 0, 0, requireWorldGuard = true) shouldBe "worldguard_unavailable"
+            guards.rejection(chunk, 0, 0, requireLands = true) shouldBe "lands_unavailable"
+            guards.rejection(chunk, 0, 0, requireWorldGuard = true) shouldBe "worldguard_unavailable"
+            verify(exactly = 0) {
+                world.getChunkAt(-1, 0)
+                chunk.entities
+                chunk.getTileEntities(false)
+            }
+        }
+    }
+
+    test("mandatory Lands distinguishes wilderness from an incomplete or stale claim index") {
+        guardScenario { paper, _, target, _ ->
+            val provider = paper.createSimplePlugin("Lands")
+            lateinit var markLoaded: Runnable
+            val integration = mockk<LandsIntegration> {
+                every { onLoad(any()) } answers { markLoaded = firstArg<Runnable>() }
+            }
+            val landWorld = mockk<LandWorld> {
+                every { world } returns target
+                every { getLandByUnloadedChunk(any(), any()) } returns null
+            }
+            val health = mockk<LandsClaimHealth> {
+                every { readable(landWorld) } returns true
+                every { locked(landWorld, any(), any()) } returns false
+            }
+            val lands = LandsClaims(integration, provider, health)
+            val hooks = TestLandsBlockHooks()
+            val x = -17
+            val z = 23
+
+            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
+            markLoaded.run()
+            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
+            paper.server.pluginManager.registerEvents(hooks, provider)
+            every { integration.getWorld(target) } returns null
+            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
+            lands.rejection(target, x, z, 0, false) shouldBe null
+
+            every { integration.getWorld(target) } returns landWorld
+            lands.rejection(target, x, z, 0, true) shouldBe null
+            every { landWorld.world } returns mockk<World>()
+            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
+            every { landWorld.world } returns target
+            every { health.readable(landWorld) } returns false
+            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
+            every { health.readable(landWorld) } returns true
+            every { health.locked(landWorld, x, z) } returns true
+            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
+            lands.isClaimed(target, x, z) shouldBe null
+            every { health.locked(landWorld, x, z) } returns false
+
+            every { landWorld.getLandByUnloadedChunk(x + 1, z - 1) } returns mockk<Land>()
+            lands.rejection(target, x, z, 0, true) shouldBe null
+            lands.rejection(target, x, z, 1, true) shouldBe "lands_claim"
+            every { landWorld.getLandByUnloadedChunk(x, z) } returns mockk<Land>()
+            lands.rejection(target, x, z, 0, true) shouldBe "lands_claim"
+            HandlerList.unregisterAll(hooks)
+            lands.rejection(target, x, z, 0, true) shouldBe "lands_unavailable"
         }
     }
 
@@ -96,6 +170,14 @@ class ChunkGuardsTest : FunSpec({
         }
     }
 })
+
+private class TestLandsBlockHooks : Listener {
+    @EventHandler
+    fun onBreak(event: BlockBreakEvent) = Unit
+
+    @EventHandler
+    fun onPlace(event: BlockPlaceEvent) = Unit
+}
 
 private fun guardScenario(scenario: (MockBukkitTestRuntime, Chunk, World, ChunkGuards) -> Unit) {
     MockBukkitTestRuntime.open().use { paper ->

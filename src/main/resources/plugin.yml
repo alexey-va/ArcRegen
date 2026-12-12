@@ -5,12 +5,12 @@ api-version: '1.21.11'
 authors: [RusCrafting]
 description: Restore inactive wilderness chunks from a clean, independent world
 depend: [ArcCore]
-softdepend: [Iris, Lands, WorldGuard, WorldEdit, FastAsyncWorldEdit]
+softdepend: [Iris, Lands, WorldGuard, WorldEdit, FastAsyncWorldEdit, My_Worlds, ArcCivs]
 commands:
   arcregen:
-    description: Проверка и восстановление чанка
+    description: Проверка и восстановление чанков и регионов
     permission: arcregen.admin
-    usage: /arcregen status
+    usage: /arcregen help
 permissions:
   arcregen.admin:
     default: op

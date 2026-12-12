@@ -3,6 +3,8 @@ package ru.arc.regen
 import org.bukkit.Bukkit
 import org.bukkit.command.CommandSender
 import org.bukkit.command.ConsoleCommandSender
+import org.bukkit.command.RemoteConsoleCommandSender
+import org.bukkit.configuration.file.YamlConfiguration
 import org.bukkit.entity.Player
 import org.bukkit.plugin.java.JavaPlugin
 import ru.arc.config.EmptyConfig
@@ -45,8 +47,8 @@ class ArcRegenPlugin : JavaPlugin() {
         lifecycle.start("version" to pluginMeta.version)
         try {
             saveDefaultConfig()
-            reloadConfig()
-            val settings = RegenSettings.read(config)
+            // JavaPlugin.reloadConfig swallows parser errors and may silently fall back to unlocked defaults.
+            val settings = RegenSettings.read(YamlConfiguration().apply { load(dataFolder.resolve("config.yml")) })
             val state = RegenActivity(this, lifecycle.tasks, settings)
             activity = state
             lifecycle.registerHealth("regeneration") {
@@ -76,40 +78,75 @@ class ArcRegenPlugin : JavaPlugin() {
         sender: CommandSender, args: Array<out String>, settings: RegenSettings, state: RegenActivity, reply: (String) -> Unit,
     ) {
         val owner = when (sender) {
-            is Player -> sender.uniqueId.toString()
             is ConsoleCommandSender -> "console"
+            is RemoteConsoleCommandSender -> "remote-console"
+            is Player -> {
+                check(!settings.consoleOnly) { "На этом сервере команды доступны только из консоли" }
+                sender.uniqueId.toString()
+            }
             else -> error("Команда доступна из консоли или от игрока")
         }
         fun world(name: String) = checkNotNull(findWorld(name)) { "Мир $name не загружен или имя неоднозначно" }
+        fun target() = world(args[1]).also {
+            check(!settings.boundOnly || settings.rule(it) != null) { "Мир ${it.name} отсутствует в списке разрешённых" }
+        }
+        fun coordinate(index: Int) = args[index].toIntOrNull() ?: error("Нужна целая координата, получено ${args[index]}")
         val engine = state.engine
-        when (args.firstOrNull()?.lowercase() ?: "status") {
+        when (val action = args.firstOrNull()?.lowercase() ?: "status") {
             "status" -> {
                 val rules = settings.rules.count { it.inactivity > 0 || it.unclaim > 0 }
-                reply("автоматических правил=$rules, в журнале=${state.tracked}, занят=${engine.busy}. " +
-                    "Последнее задание — ${engine.last.substringBefore(". Подтвердить")}")
+                val manual = if (settings.boundOnly) settings.rules.joinToString { it.target } else "доступные миры"
+                reply("Ручной режим — $manual, автоматических правил=$rules, в журнале=${state.tracked}. " + engine.status(owner))
             }
             "prepare" -> {
                 require(args.size == 3) { "/arcregen prepare <мир> <новый_эталон>" }
                 check(!engine.busy) { "Выполняется другое задание" }
-                state.prepare(world(args[1]), args[2], reply)
-            }
-            "preview" -> {
-                require(args.size in 4..5) { "/arcregen preview <мир> <чанк_X> <чанк_Z> [эталон]" }
-                val target = world(args[1])
+                check(!settings.managedVanilla) { "Плагин управляет эталоном автоматически" }
+                val target = target()
                 val rule = settings.rule(target)
-                val name = args.getOrNull(4) ?: rule?.reference ?: error("Укажите отдельный мир-эталон")
+                require(rule == null || rule.reference.substringAfter(':') == args[2]) { "В конфигурации указан другой эталон" }
+                state.prepare(target, args[2], reply)
+            }
+            "preview", "area", "region" -> {
+                val end = if (action == "area") 6 else 4
+                require(args.size in end..end + 1) { syntax(action) }
+                val target = target()
+                val rule = settings.rule(target)
+                val name = args.getOrNull(end) ?: rule?.reference ?: error("Укажите отдельный мир-эталон")
                 val reference = world(name)
                 require(rule == null || reference.matchesWorld(rule.reference)) { "У мира уже указан другой эталон" }
-                val x = args[2].toIntOrNull() ?: error("Нужен номер чанка X")
-                val z = args[3].toIntOrNull() ?: error("Нужен номер чанка Z")
-                engine.preview(Selection(ChunkId(target.uid, x, z), reference.uid), owner, reply)
+                val area = when (action) {
+                    "area" -> RegenArea.area(coordinate(2), coordinate(3), coordinate(4), coordinate(5))
+                    "region" -> RegenArea.region(coordinate(2), coordinate(3))
+                    else -> RegenArea.chunk(coordinate(2), coordinate(3))
+                }
+                engine.preview(Selection(target.uid, reference.uid, area), owner, reply)
             }
             "apply" -> {
-                require(args.size == 2) { "/arcregen apply <код из preview>" }
+                require(args.size == 2) { "/arcregen apply <код проверки>" }
                 engine.apply(owner, args[1], reply)
             }
-            else -> reply("Команды — status, prepare, preview, apply")
+            "cancel" -> reply(engine.cancel(owner))
+            "check" -> {
+                require(args.size == 4) { "/arcregen check <мир> <блок_X> <блок_Z>" }
+                val target = target()
+                val x = coordinate(2)
+                val z = coordinate(3)
+                val selection = RegenArea.area(x, z, x, z)
+                reply(engine.checkClaims(target, selection.chunk(target.uid, 0)))
+            }
+            else -> {
+                listOf("preview", "area", "region").forEach { reply(syntax(it)) }
+                reply("Сначала проверка. Затем /arcregen apply <код> или /arcregen cancel. Ход работы — /arcregen status")
+                reply("Проверить приват без загрузки чанка — /arcregen check <мир> <блок_X> <блок_Z>")
+            }
         }
+    }
+
+    private fun syntax(action: String) = when (action) {
+        "area" -> "/arcregen area <мир> <блок_X1> <блок_Z1> <блок_X2> <блок_Z2> [эталон]"
+        "region" -> "/arcregen region <мир> <регион_X> <регион_Z> [эталон]"
+        else -> "/arcregen preview <мир> <чанк_X> <чанк_Z> [эталон]"
     }
 
     private fun fail(lifecycle: PaperPluginRuntime, failure: Throwable) {

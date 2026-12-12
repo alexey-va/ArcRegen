@@ -11,7 +11,6 @@ import org.bukkit.event.block.BlockPlaceEvent
 import org.bukkit.event.player.PlayerBucketEmptyEvent
 import org.bukkit.event.player.PlayerBucketFillEvent
 import org.bukkit.event.player.PlayerInteractEvent
-import org.bukkit.event.player.PlayerTeleportEvent
 import org.bukkit.plugin.java.JavaPlugin
 import ru.arc.core.LifecycleTaskScope
 import java.util.concurrent.CompletableFuture
@@ -26,7 +25,7 @@ internal class RegenActivity(
     private val tasks: LifecycleTaskScope,
     private val settings: RegenSettings,
 ) : Listener {
-    private val references = VanillaReferences(plugin.server)
+    private val references = VanillaReferences(plugin.server, settings.managedVanilla)
     private val terrain = TerrainSources(plugin, settings.legacyIris)
     private val wilderness = ActivityLedger(plugin.dataPath.resolve("wilderness"))
     private val unclaimed = ActivityLedger(plugin.dataPath.resolve("unclaimed"))
@@ -40,6 +39,7 @@ internal class RegenActivity(
     val tracked get() = wilderness.size + unclaimed.size
 
     fun start(onReady: () -> Unit, onFailure: (Throwable) -> Unit) {
+        plugin.server.pluginManager.registerEvents(ReferenceAccess(plugin, settings), plugin)
         plugin.server.pluginManager.registerEvents(this, plugin)
         val token = tasks.token()
         val activity = wilderness.load().thenCombine(unclaimed.load()) { a, b -> a to b }
@@ -71,8 +71,7 @@ internal class RegenActivity(
                     if (settings.rules.any { it.unclaim > 0 } && !landsListening) {
                         plugin.logger.warning("Lands unavailable. Unclaim timer disabled.")
                     }
-                    ready = true
-                    if (settings.rules.isNotEmpty()) {
+                    if (settings.rules.any { it.inactivity > 0 || it.unclaim > 0 }) {
                         tasks.runTimer(100L, 100L) {
                             CompletableFuture.allOf(wilderness.save(), unclaimed.save()).whenComplete { _, failure ->
                                 if (failure != null) tasks.runSync(token) { onFailure(failure) }
@@ -80,7 +79,26 @@ internal class RegenActivity(
                         }
                         tasks.runTimer(settings.interval, settings.interval, ::scan)
                     }
-                    onReady()
+                    fun markReady() {
+                        ready = true
+                        onReady()
+                    }
+                    if (settings.managedVanilla) {
+                        val rule = settings.rules.single()
+                        val target = checkNotNull(findWorld(rule.target)) { "Мир ${rule.target} не загружен" }
+                        check(terrain.kind(target) == "vanilla")
+                        if (saved.third.isEmpty()) {
+                            check(findWorld(rule.reference) == null) { "Эталон существует без привязки ArcRegen" }
+                            plugin.logger.info(terrain.prepare(target, rule.reference))
+                            val reference = checkNotNull(findWorld(rule.reference))
+                            references.remember(target, reference).whenComplete { _, failure ->
+                                tasks.runSync(token) { if (failure != null) onFailure(failure) else markReady() }
+                            }
+                            return@runSync
+                        }
+                        references.validate(target, checkNotNull(findWorld(rule.reference)) { "Эталон не загружен" })
+                    }
+                    markReady()
                 } catch (failure: Throwable) {
                     onFailure(failure)
                 }
@@ -117,7 +135,7 @@ internal class RegenActivity(
                 val delay = if (release) rule.unclaim else rule.inactivity
                 if (!due(ledger.last(id), delay, now) || !world.isChunkLoaded(id.x, id.z)) continue
                 val reference = findWorld(rule.reference) ?: continue
-                engine.automatic(Selection(id, reference.uid))
+                engine.automatic(Selection(id.world, reference.uid, RegenArea.chunk(id.x, id.z)))
                 return
             }
         }
@@ -140,11 +158,6 @@ internal class RegenActivity(
         if (!changed && wilderness.last(id) == null && unclaimed.last(id) == null) return
         unclaimed.forget(id)
         if (rule.inactivity > 0) wilderness.touch(id, System.currentTimeMillis()) else wilderness.forget(id)
-    }
-
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    fun protectReference(event: PlayerTeleportEvent) {
-        if (settings.rules.any { event.to.world.matchesWorld(it.reference) }) event.isCancelled = true
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)

@@ -19,3 +19,12 @@ max-biome-changes: 64
 tick-budget-ms: 2
 # 3.9.2 cannot prove which historical pack generated an existing chunk.
 allow-legacy-iris: false
+# Restrict all manual commands to the configured target/reference pairs.
+bound-worlds-only: false
+console-only: false
+# For a dedicated ordinary Overworld, prepare the bound reference and require its receipt.
+managed-vanilla: false
+# Fail closed when any required integration is absent or not ready.
+require-lands: false
+require-worldguard: false
+required-block-providers: []

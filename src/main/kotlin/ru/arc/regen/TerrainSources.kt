@@ -1,7 +1,6 @@
 package ru.arc.regen
 
 import org.bukkit.NamespacedKey
-import org.bukkit.Server
 import org.bukkit.World
 import org.bukkit.WorldCreator
 import org.bukkit.WorldType
@@ -28,6 +27,7 @@ internal class TerrainSources(
         require(target.uid != reference.uid && target.key != reference.key && !target.name.equals(reference.name, true)) {
             "Эталон должен быть отдельным миром"
         }
+        check(reference.players.isEmpty()) { "В эталоне есть игроки" }
         require(target.seed == reference.seed && target.minHeight == reference.minHeight &&
             target.maxHeight == reference.maxHeight && target.canGenerateStructures() == reference.canGenerateStructures()) {
             "У миров отличаются сид, высота или генерация структур"
@@ -49,7 +49,7 @@ internal class TerrainSources(
         }
         val source = inspect(target)
         val key = if (source == null) NamespacedKey.minecraft(name) else checkNotNull(NamespacedKey.fromString("iris:$name"))
-        checkFree(name, key)
+        val directory = checkFree(name, key)
         if (source != null) {
             val dimension = source.signature.dimension
             require(!source.signature.legacy) { "Для Iris 3.9.2 укажите уже созданный эталон" }
@@ -63,15 +63,14 @@ internal class TerrainSources(
             .seed(target.seed).generateStructures(target.canGenerateStructures())
         require(creator.key() == key) { "Имя зарезервировано сервером" }
         val created = checkNotNull(server.createWorld(creator)) { "Сервер не создал эталон" }
-        check(created.key == key) { "Созданный мир получил другой ключ" }
+        created.checkVanillaSlot(server, name, directory)
         validate(target, created)
         return "Эталон ${created.name} создан и проверен."
     }
 
-    private fun checkFree(name: String, key: NamespacedKey) {
+    private fun checkFree(name: String, key: NamespacedKey): Path {
         // Paper 26 stores dimensions under the main level. Paper 1.21 still uses worldContainer/name.
-        val level = Server::class.java.methods.firstOrNull { it.name == "getLevelDirectory" && it.parameterCount == 0 }
-            ?.invoke(server) as Path?
+        val level = server.paperLevel()
         val names = mutableSetOf(name)
         if (level != null) {
             val prefix = "${level.fileName}_iris_"
@@ -88,6 +87,7 @@ internal class TerrainSources(
             server.getWorld(it) == null && Files.notExists(container.resolve(it), NOFOLLOW_LINKS) &&
                 !server.spigot().bukkitConfig.contains("worlds.$it")
         }) { "Имя, настройки или каталог эталона уже заняты" }
+        return (level?.resolve("dimensions")?.resolve(key.namespace) ?: container).resolve(name)
     }
 
     private class IrisSource(val engine: Any, val signature: Signature)
@@ -104,7 +104,8 @@ internal class TerrainSources(
         if (generator == null) {
             // A disabled generator can leave a null Bukkit generator in an explicitly configured world.
             val settings = server.spigot().bukkitConfig.getConfigurationSection("worlds.${world.name}")
-            require(world.key.namespace == "minecraft" && world.biomeProvider == null && world.populators.isEmpty() &&
+            require(world.populators.isEmpty()) { "У мира ${world.name} есть дополнительные обработчики генерации" }
+            require(world.key.namespace == "minecraft" && world.biomeProvider == null &&
                 world.worldType == WorldType.NORMAL && ordinary(world) && settings?.getString("generator").isNullOrBlank() &&
                 settings?.getString("biome-provider").isNullOrBlank() &&
                 (world.key.key != "overworld" || server.worldType.lowercase() in setOf("default", "normal", "minecraft:normal"))) {
