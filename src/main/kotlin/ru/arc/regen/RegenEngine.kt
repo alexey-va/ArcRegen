@@ -8,6 +8,7 @@ import org.bukkit.Material
 import org.bukkit.World
 import org.bukkit.block.Container
 import org.bukkit.block.Sign
+import org.bukkit.block.TileState
 import org.bukkit.block.data.BlockData
 import org.bukkit.plugin.java.JavaPlugin
 import org.bukkit.util.BoundingBox
@@ -41,7 +42,13 @@ internal class RegenEngine(
     private val guards = ChunkGuards(plugin)
     private val tickets = PaperChunkTicketRegistry(plugin)
     private val worker = BoundedAsyncExecutor("arcregen-compare", capacity = 1)
-    private val queue = BudgetedTaskQueue(scope, maximumSteps = 256, maximumNanos = settings.tickNanos, maximumPending = 1)
+    // A verification step can be a single cheap read. Let the tick budget, not a
+    // 256-position ceiling, pace large diffs. Writes still have their own batch cap.
+    private val queue = BudgetedTaskQueue(scope, maximumSteps = 4096, maximumNanos = settings.tickNanos, maximumPending = 1)
+    // Build on the owning thread. The comparison worker only needs an immutable type lookup.
+    private val tileTypes = Material.entries.filterTo(java.util.EnumSet.noneOf(Material::class.java)) {
+        !it.name.startsWith("LEGACY_") && it.isBlock && protectionRead(true) { it.createBlockData().createBlockState() is TileState }
+    }
     private val fawe = plugin.server.pluginManager.getPlugin("FastAsyncWorldEdit")?.takeIf { it.isEnabled }
         ?.takeIf {
             runCatching {
@@ -257,6 +264,9 @@ internal class RegenEngine(
                 val diff = job.result
                 val code = failure?.message
                 if (job.written > job.reverted && failure != null) {
+                    plugin.logger.log(Level.WARNING,
+                        "Restore interrupted at $id after ${job.written} edits, reverted=${job.reverted}, " +
+                            "rollback=${job.undoBlocker ?: "incomplete"}", failure)
                     return@run finish("Частичная запись ${id.x} ${id.z}, записано=${job.written}, отменено=${job.reverted}")
                 }
                 when {
@@ -316,7 +326,7 @@ internal class RegenEngine(
             if (owner == null && affected == 0 && failure == null && !cancelled) return
             last = summary(state)
             if (failure != null && owner != null) plugin.logger.warning(last)
-            if (selection.force && !previewOnly) plugin.logger.info(last)
+            else if (selection.force && !previewOnly) plugin.logger.info(last)
             val confirm = previewOnly && failure == null && !cancelled && approved.isNotEmpty()
             lastBrief = if (failure == null) brief(state) else "Ошибка · $failure"
             if (actor == null) reply(last)
@@ -363,8 +373,11 @@ internal class RegenEngine(
         var interrupted = false
         var written = 0
         var reverted = 0
+        var undoBlocker: String? = null
+            private set
         private var stopped: Throwable? = null
         private var undoIndex = -1
+        private var undoTiles: Set<Int> = emptySet()
         private var failedBatch = Int.MAX_VALUE
         var result: TerrainDiff? = null
         var digest: String? = null
@@ -419,21 +432,38 @@ internal class RegenEngine(
             val chunk = checkNotNull(destination)
             if (checkedTick != Bukkit.getCurrentTick()) {
                 refreshActorBounds()
-                if (Bukkit.getWorld(id.world) !== target || !providersReady() ||
-                    guards.rejection(chunk, 0, settings.claimRadius, settings.requireLands, settings.requireWorldGuard,
-                        expireContainers, batch.ignoredPlayer, allowedClaims, preserved) != null) return true
+                undoTiles = emptySet()
+                val denied = when {
+                    Bukkit.getWorld(id.world) !== target -> "world_unloaded"
+                    !providersReady() -> "block_protection_unavailable"
+                    else -> guards.rejection(chunk, 0, settings.claimRadius, settings.requireLands, settings.requireWorldGuard,
+                        expireContainers, batch.ignoredPlayer, allowedClaims, preserved) { live ->
+                        // A newly protected block can veto its own undo, not unrelated terrain.
+                        undoTiles = live
+                        true
+                    }
+                }
+                if (denied != null) {
+                    undoBlocker = denied
+                    return true
+                }
                 checkedTick = Bukkit.getCurrentTick()
             }
             val diff = checkNotNull(result)
-            if (protectionRead(false) {
-                    // Closing a failed FAWE session can flush a subset. Never rewrite a position
-                    // which is still at its original state, or an unrelated third state.
-                    if (undoIndex < failedBatch || !unchanged(chunk, diff.blocks[undoIndex])) {
-                        process(chunk, diff, undoIndex, write = true, undo = true)
-                    }
-                    true
-                }) reverted++
-            if (--undoIndex >= 0) return false
+            val start = diff.undoStart(undoIndex)
+            do {
+                if (diff.protectedAt(undoIndex, undoTiles)) {
+                    undoBlocker = "protected_tile"
+                } else if (protectionRead(false) {
+                        // Failed FAWE sessions can flush a subset. Never overwrite an
+                        // unchanged position or an unrelated third state.
+                        if (undoIndex < failedBatch || !unchanged(chunk, diff.blocks[undoIndex])) {
+                            process(chunk, diff, undoIndex, write = true, undo = true)
+                        }
+                        true
+                    }) reverted++
+            } while (--undoIndex >= start)
+            if (undoIndex >= 0) return false
             if (diff.biomes.isNotEmpty()) target.refreshChunk(id.x, id.z)
             return true
         }
@@ -492,9 +522,10 @@ internal class RegenEngine(
                 val top = target.maxHeight
                 val window = clip
                 val includeContainers = expireContainers
+                val force = batch.selection.force
                 val detailed = batch.owner != null && !batch.quickForce && (batch.proof != null || batch.previewOnly)
                 comparing = worker.submit {
-                    val diff = TerrainDiff.compare(a, b, bottom, top, settings, window, includeContainers, fixed)
+                    val diff = TerrainDiff.compare(a, b, bottom, top, settings, window, includeContainers, fixed, tileTypes, force)
                     diff to if (detailed) diff.digest() else ""
                 }
                 return false
@@ -631,7 +662,13 @@ internal class RegenEngine(
             check(source.players.isEmpty()) { "В эталоне есть игроки" }
             check(providersReady()) { "block_protection_unavailable" }
             guards.rejection(checkNotNull(destination), settings.playerRadius, settings.claimRadius, settings.requireLands,
-                settings.requireWorldGuard, expireContainers, batch.ignoredPlayer, allowedClaims, preserved)?.let { error(it) }
+                settings.requireWorldGuard, expireContainers, batch.ignoredPlayer, allowedClaims, preserved) { live ->
+                // Reading an unrelated pending tile can materialize it between ticks.
+                val diff = result ?: return@rejection false
+                if ((0 until diff.size).any { diff.protectedAt(it, live) }) return@rejection false
+                preserved = live
+                true
+            }?.let { error(it) }
             if (!batch.selection.force) checkInactivity()
         }
 
@@ -746,7 +783,7 @@ internal class RegenEngine(
 internal fun batchEnd(changes: List<Change<BlockData>>, start: Int): Int {
     if (changes.size - start < 32) return start
     var end = start
-    while (end < changes.size && end - start < 256) {
+    while (end < changes.size && end - start < 512) {
         val c = changes[end]
         if (c.before.material !in batchTypes || c.after.material !in batchTypes) break
         end++

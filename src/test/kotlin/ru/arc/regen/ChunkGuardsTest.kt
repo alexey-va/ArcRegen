@@ -293,7 +293,7 @@ class ChunkGuardsTest : FunSpec({
         }
     }
 
-    test("block entities and player possessions keep the whole chunk out of regeneration") {
+    test("force ignores non-player entities but still verifies block entities") {
         guardScenario { _, chunk, _, guards ->
             val tile = mockk<BlockState>()
             every { chunk.getTileEntities(false) } returns arrayOf(tile)
@@ -307,8 +307,19 @@ class ChunkGuardsTest : FunSpec({
             listOf(mockk<ItemFrame>(), mockk<ArmorStand>(), mockk<Vehicle>(), pet).forEach { entity ->
                 every { chunk.entities } returns arrayOf<Entity>(entity)
                 guards.rejection(chunk, 0, 0) shouldBe "protected_entity"
-                guards.rejection(chunk, 0, 0, allowedClaims = ClaimStatus()) shouldBe "protected_entity"
+                guards.rejection(chunk, 0, 0, allowedClaims = ClaimStatus(), preserved = emptySet()) shouldBe null
             }
+        }
+    }
+
+    test("force does not load or inspect entities during preparation, write or rollback") {
+        guardScenario { _, chunk, _, guards ->
+            every { chunk.isEntitiesLoaded } returns false
+            guards.rejection(chunk, 0, 0, allowedClaims = ClaimStatus(), preserved = emptySet()) shouldBe null
+            verify(exactly = 0) { chunk.isEntitiesLoaded; chunk.entities }
+            guards.rejection(chunk, 0, 0) shouldBe "chunk_unavailable"
+            every { chunk.isLoaded } returns false
+            guards.rejection(chunk, 0, 0, allowedClaims = ClaimStatus(), preserved = emptySet()) shouldBe "chunk_unavailable"
         }
     }
 

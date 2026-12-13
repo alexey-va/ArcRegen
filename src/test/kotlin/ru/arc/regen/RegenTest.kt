@@ -109,14 +109,15 @@ class RegenTest : FunSpec({
         MockBukkitTestRuntime.open().use {
             val stone = Material.STONE.createBlockData()
             val marker = Material.MAGENTA_CONCRETE.createBlockData()
-            val sensor = Material.SCULK_SENSOR.createBlockData()
-            fun image(modified: Boolean, sculk: Boolean = false): ChunkSnapshot {
+            fun image(modified: Boolean, special: Material? = null): ChunkSnapshot {
+                val data = special?.createBlockData()
                 return Proxy.newProxyInstance(javaClass.classLoader, arrayOf(ChunkSnapshot::class.java)) { _, method, args ->
                     when (method.name) {
                         "getX" -> -5
                         "getZ" -> 42
+                        "getBlockType" -> data?.material?.takeIf { args.toList() == listOf(0, -4, 0) } ?: Material.STONE
                         "getBlockData" -> when {
-                            args.toList() == listOf(0, -4, 0) && sculk -> sensor
+                            args.toList() == listOf(0, -4, 0) && data != null -> data
                             modified && (args.toList() == listOf(0, -4, 0) || args.toList() == listOf(15, -1, 15)) -> marker
                             else -> stone
                         }
@@ -154,8 +155,25 @@ class RegenTest : FunSpec({
                 TerrainDiff.compare(a, b, -4, 0, config().copy(maxBiomes = 0))
             }.message shouldBe "biome_change_limit"
             shouldThrow<IllegalStateException> {
-                TerrainDiff.compare(image(true, sculk = true), b, -4, 0, config())
+                TerrainDiff.compare(image(true, Material.SCULK_SENSOR), b, -4, 0, config())
             }.message shouldBe "block_entity"
+
+            // A newly generated reference can have a nest in BlockData and an empty tile list.
+            val nest = image(false, Material.BEE_NEST)
+            val tiles = setOf(Material.BEE_NEST, Material.BELL, Material.CHEST, Material.OAK_SIGN)
+            val forced = TerrainDiff.compare(a, nest, -4, 0, config(), tileTypes = tiles, force = true)
+            forced.blocks shouldBe diff.blocks.takeLast(1)
+            forced.protectedTiles shouldBe 1
+            TerrainDiff.compare(nest, a, -4, 0, config(), tileTypes = tiles, force = true)
+                .blocks shouldBe diff.blocks.takeLast(1).map { it.direction(true) }
+            shouldThrow<IllegalStateException> {
+                TerrainDiff.compare(a, nest, -4, 0, config(), tileTypes = tiles)
+            }.message shouldBe "reference_block_entity"
+            val chest = image(false, Material.CHEST)
+            TerrainDiff.compare(a, chest, -4, 0, config(), expireContainers = true, tileTypes = tiles, force = true)
+                .containers.single().after.material shouldBe Material.CHEST
+            TerrainDiff.compare(a, chest, -4, 0, config(), tileTypes = tiles, force = true)
+                .containers.size shouldBe 0
         }
     }
 })

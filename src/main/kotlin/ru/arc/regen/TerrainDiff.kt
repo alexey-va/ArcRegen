@@ -1,6 +1,7 @@
 package ru.arc.regen
 
 import org.bukkit.ChunkSnapshot
+import org.bukkit.Material
 import org.bukkit.block.Biome
 import org.bukkit.block.data.BlockData
 import java.security.MessageDigest
@@ -17,9 +18,34 @@ data class TerrainDiff(
     val batchEnds: Set<Int> = emptySet(),
     val kept: Int = 0,
     val protectedTiles: Int = 0,
+    /** Inventory indices joined to their predecessor by an existing or future chest pair. */
+    private val linked: Set<Int> = emptySet(),
 ) {
     val containerStart get() = blocks.size + biomes.size
     val size get() = containerStart + containers.size
+
+    internal fun protectedAt(index: Int, fixed: Set<Int>): Boolean {
+        if (fixed.isEmpty()) return false
+        if (index < blocks.size) return blocks[index].let { tileKey(it.x, it.y, it.z) in fixed }
+        if (index < containerStart) {
+            val cell = biomes[index - blocks.size].let { tileKey(it.x, it.y, it.z) }
+            return fixed.any { (it and 0x333.inv()) == cell }
+        }
+        // A scheduling batch can span independent inventories. Only a connected
+        // group of chest halves shares protection and a single undo step.
+        for (i in undoStart(index) - containerStart until containers.size) {
+            val c = containers[i]
+            if (tileKey(c.x, c.y, c.z) in fixed) return true
+            if (i + 1 !in linked) break
+        }
+        return false
+    }
+
+    internal fun undoStart(index: Int): Int {
+        var start = index
+        while (start > containerStart && start - containerStart in linked) start--
+        return start
+    }
 
     /** A repeated force command approves terrain in the selected chunks, never a different set of container edits. */
     fun digest(force: Boolean = false): String {
@@ -39,7 +65,7 @@ data class TerrainDiff(
         fun compare(
             before: ChunkSnapshot, source: ChunkSnapshot, bottom: Int, top: Int,
             settings: RegenSettings, clip: Clip = Clip(), expireContainers: Boolean = false,
-            preserved: Set<Int> = emptySet(),
+            preserved: Set<Int> = emptySet(), tileTypes: Set<Material> = emptySet(), force: Boolean = false,
         ): TerrainDiff {
             require(before.x == source.x && before.z == source.z && bottom < top && bottom % 4 == 0 && top % 4 == 0)
             val blocks = mutableListOf<Change<BlockData>>()
@@ -54,10 +80,23 @@ data class TerrainDiff(
                 val a = before.getBlockData(x, y, z)
                 val b = source.getBlockData(x, y, z)
                 if (a == b) continue
-                // A sign-to-container transition needs both kinds of tile data. Leave it
-                // and any future chest partner intact, just like other unsupported edits.
-                if (SignEdits.isSign(a.material) && ContainerEdits.isContainer(b.material)) fixed.add(tileKey(x, y, z))
-                if (tileKey(x, y, z) in fixed) {
+                // Paper may have the block (e.g. a bee nest) in the palette before its
+                // block entity is materialized. Never let it become a plain terrain edit.
+                val key = tileKey(x, y, z)
+                val from = a.material
+                val to = b.material
+                val sign = SignEdits.isSign(from)
+                val oldTile = from in tileTypes && !(expireContainers && ContainerEdits.isContainer(from)) && !(force && sign)
+                val newTile = to in tileTypes && !(expireContainers && ContainerEdits.isContainer(to))
+                // A Lands bell can be absent from the active tile list too. Check the
+                // snapshot above storage even when the bell itself has not changed.
+                val bell = (from == Material.BARREL || to == Material.BARREL) && y + 1 < top &&
+                    (before.getBlockType(x, y + 1, z) == Material.BELL || source.getBlockType(x, y + 1, z) == Material.BELL)
+                if (oldTile || newTile || bell || (sign && ContainerEdits.isContainer(to))) {
+                    check(force) { if (oldTile || bell) "block_entity" else "reference_block_entity" }
+                    fixed.add(key)
+                }
+                if (key in fixed) {
                     skipped++
                 } else {
                     check(!naturalSculk(a.material) && !naturalSculk(b.material)) { "block_entity" }
@@ -75,6 +114,9 @@ data class TerrainDiff(
                     val old = before.getBiome(x, y, z)
                     val fresh = source.getBiome(x, y, z)
                     if (old.key != fresh.key) {
+                        // Equal block states bypass the diff above. Only inspect the
+                        // 64 positions of a biome cell which would otherwise be changed.
+                        if (tileTypes.isNotEmpty() && (hasTile(before, x, y, z, tileTypes) || hasTile(source, x, y, z, tileTypes))) continue
                         check(biomes.size < settings.maxBiomes) { "biome_change_limit" }
                         biomes.add(Change(x, y, z, old, fresh))
                     }
@@ -82,6 +124,13 @@ data class TerrainDiff(
             }
             if (containers.isEmpty()) return TerrainDiff(blocks, biomes, protectedTiles = skipped)
             return planContainers(blocks, biomes, containers, clip, fixed).copy(protectedTiles = skipped)
+        }
+
+        private fun hasTile(snapshot: ChunkSnapshot, x: Int, y: Int, z: Int, types: Set<Material>): Boolean {
+            for (dx in x..x + 3) for (dy in y..y + 3) for (dz in z..z + 3) {
+                if (snapshot.getBlockType(dx, dy, dz) in types) return true
+            }
+            return false
         }
 
         // Both existing and future double chests must stay together. A pair straddling a
@@ -93,6 +142,7 @@ data class TerrainDiff(
             val remaining = tiles.associateByTo(linkedMapOf()) { Triple(it.x, it.y, it.z) }
             val ordered = mutableListOf<Change<BlockData>>()
             val ends = mutableSetOf<Int>()
+            val linked = mutableSetOf<Int>()
             var batch = 0
             while (remaining.isNotEmpty()) {
                 val group = mutableListOf(remaining.remove(remaining.keys.first())!!)
@@ -111,11 +161,12 @@ data class TerrainDiff(
                     ends.add(ordered.size)
                     batch = 0
                 }
+                for (offset in 1 until group.size) linked.add(ordered.size + offset)
                 ordered.addAll(group)
                 batch += group.size
             }
             if (ordered.isNotEmpty()) ends.add(ordered.size)
-            return TerrainDiff(blocks, biomes, ordered, ends, tiles.size - ordered.size)
+            return TerrainDiff(blocks, biomes, ordered, ends, tiles.size - ordered.size, linked = linked)
         }
 
         private const val BATCH_LIMIT = 16

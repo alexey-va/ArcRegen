@@ -84,7 +84,7 @@ class ForceApprovalTest : FunSpec({
         fun dataOf(type: Material) = mockk<BlockData> { every { material } returns type }
         val block = Change(0, 0, 0, dataOf(Material.STONE), dataOf(Material.AIR))
         val changes = MutableList(600) { block }
-        batchEnd(changes, 0) shouldBe 256
+        batchEnd(changes, 0) shouldBe 512
         batchEnd(changes, 580) shouldBe 580
         batchEnd(changes, 604) shouldBe 604
         changes[45] = block.copy(before = dataOf(Material.OAK_WALL_HANGING_SIGN))

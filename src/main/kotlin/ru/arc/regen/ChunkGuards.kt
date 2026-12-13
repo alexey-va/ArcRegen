@@ -124,11 +124,14 @@ class ChunkGuards internal constructor(private val lands: ClaimGuard, private va
     fun rejection(
         chunk: Chunk, playerRadius: Int, claimRadius: Int, requireLands: Boolean = false, requireWorldGuard: Boolean = false,
         allowContainers: Boolean = false, actor: UUID? = null, allowedClaims: ClaimStatus? = null,
-        preserved: Set<Int>? = null,
+        preserved: Set<Int>? = null, acceptChangedTiles: ((Set<Int>) -> Boolean)? = null,
     ): String? {
         if (!Bukkit.isPrimaryThread()) return "off_thread"
         return protectionRead("chunk_unavailable") {
-            if (!chunk.isLoaded || !chunk.isEntitiesLoaded) return "chunk_unavailable"
+            // Only a force request holds a claim snapshot. It edits terrain regardless
+            // of non-player entities, including ones entering mid-write or mid-rollback.
+            val force = allowedClaims != null
+            if (!chunk.isLoaded || (!force && !chunk.isEntitiesLoaded)) return "chunk_unavailable"
             val world = chunk.world
             val x = chunk.x
             val z = chunk.z
@@ -142,9 +145,10 @@ class ChunkGuards internal constructor(private val lands: ClaimGuard, private va
             readClaims(world, x, z, claimRadius, requireLands, requireWorldGuard, allowedClaims != null)
                 .blockingReason(allowedClaims)?.let { return it }
             if (allowedClaims != null && preserved != null) {
-                if (preserved(chunk, allowContainers) != preserved) return "changed_during_work"
+                val live = preserved(chunk, allowContainers)
+                if (live != preserved && acceptChangedTiles?.invoke(live) != true) return "changed_during_work"
             } else if (hasProtectedTiles(chunk, allowContainers)) return "block_entity"
-            if (chunk.entities.any(::protectedEntity)) return "protected_entity"
+            if (!force && chunk.entities.any(::protectedEntity)) return "protected_entity"
             null
         }
     }

@@ -37,10 +37,44 @@ class ContainerEditsTest : FunSpec({
                 every { getBiome(0, 0, 0) } returns if (source) Biome.PLAINS else Biome.DESERT
             }
             val settings = RegenSettings.read(YamlConfiguration().apply { loadFromString("worlds: []") })
-            val diff = TerrainDiff.compare(snapshot(false), snapshot(true), 0, 4, settings, Clip(0, 0, 3, 3), true)
+            val diff = TerrainDiff.compare(
+                snapshot(false), snapshot(true), 0, 4, settings, Clip(0, 0, 3, 3), expireContainers = true,
+                tileTypes = setOf(Material.OAK_WALL_SIGN, Material.CHEST), force = true,
+            )
             diff.protectedTiles shouldBe 1
             diff.kept shouldBe 1
             diff.size shouldBe 0
+        }
+    }
+
+    test("a palette-only bell protects the barrel below it and the matching biome cell") {
+        MockBukkitTestRuntime.open().use {
+            val air = data(Material.AIR)
+            val barrel = data(Material.BARREL)
+            val bell = data(Material.BELL)
+            val nest = data(Material.BEE_NEST)
+            fun snapshot(source: Boolean) = mockk<ChunkSnapshot> {
+                every { x } returns 0
+                every { z } returns 0
+                every { getBlockData(any(), any(), any()) } returns air
+                every { getBlockType(any(), any(), any()) } returns Material.AIR
+                every { getBlockData(1, 0, 0) } returns if (source) air else barrel
+                every { getBlockType(1, 1, 0) } returns Material.BELL
+                every { getBlockData(1, 1, 0) } returns bell
+                every { getBlockType(4, 0, 0) } returns Material.BEE_NEST
+                every { getBlockData(4, 0, 0) } returns nest
+                every { getBiome(any(), any(), any()) } returns if (source) Biome.PLAINS else Biome.DESERT
+            }
+            val settings = RegenSettings.read(YamlConfiguration().apply { loadFromString("worlds: []") })
+            val diff = TerrainDiff.compare(
+                snapshot(false), snapshot(true), 0, 4, settings, Clip(0, 0, 11, 3), expireContainers = true,
+                tileTypes = setOf(Material.BARREL, Material.BELL, Material.BEE_NEST), force = true,
+            )
+            diff.protectedTiles shouldBe 1
+            diff.containers.size shouldBe 0
+            diff.biomes.single().x shouldBe 8
+            diff.protectedAt(0, setOf(tileKey(4, 0, 0))) shouldBe false
+            diff.protectedAt(0, setOf(tileKey(11, 3, 3))) shouldBe true
         }
     }
 
@@ -70,6 +104,14 @@ class ContainerEditsTest : FunSpec({
         val right = Change(1, 10, 0, chestData(Material.CHEST, ChestData.Type.RIGHT, BlockFace.NORTH), air)
         val diff = TerrainDiff.planContainers(emptyList(), emptyList(), singles + left + right, Clip())
         diff.batchEnds shouldBe setOf(15, 17)
+        val protectedHalf = diff.containers.last().let { setOf(tileKey(it.x, it.y, it.z)) }
+        diff.protectedAt(14, protectedHalf) shouldBe false
+        diff.protectedAt(15, protectedHalf) shouldBe true
+        diff.protectedAt(16, protectedHalf) shouldBe true
+        diff.undoStart(16) shouldBe 15
+        diff.undoStart(14) shouldBe 14
+        val protectedBarrel = setOf(tileKey(5, 5, 0))
+        (0 until diff.size).filter { diff.protectedAt(it, protectedBarrel) } shouldBe listOf(5)
         diff.containers.takeLast(2) shouldBe listOf(left, right)
         diff.kept shouldBe 0
     }
