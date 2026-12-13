@@ -117,6 +117,10 @@ class ArcRegenPlugin : JavaPlugin() {
         fun coordinate(index: Int) = args[index].toIntOrNull() ?: error("Нужна целая координата, получено ${args[index]}")
         val engine = state.engine
         when (val action = command.action) {
+            "queue" -> {
+                check(sender is ConsoleCommandSender) { "Очередью управляет консоль сервера" }
+                state.worldQueue.command(args, reply)
+            }
             "status" -> {
                 if (sender is Player) {
                     engine.playerStatus(owner, reply)
@@ -129,6 +133,7 @@ class ArcRegenPlugin : JavaPlugin() {
                 }
                 val detail = if (timers.isEmpty()) "" else "Защита после действия — $timers. "
                 reply("Ручной режим — $manual, автоматических правил=$rules, в журнале=${state.tracked}. " + detail + engine.status(owner))
+                if (state.worldQueue.holdsAutomatic) reply(state.worldQueue.status())
                 engine.prompt(owner, reply)
             }
             "prepare" -> {
@@ -204,6 +209,7 @@ class ArcRegenPlugin : JavaPlugin() {
                 reply("/arcregen apply <код> — применить план")
                 reply("/arcregen status или /arcregen cancel")
                 reply("/arcregen check <мир> <X> <Z> — по блоку")
+                reply("/arcregen queue status — очередь восстановления")
             }
         }
     }

@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "ru.ruscrafting"
-version = "0.5.1"
+version = "0.6.0"
 description = "Regenerate inactive wilderness chunks using the original terrain generator"
 
 repositories {

@@ -157,6 +157,43 @@ internal class RegenEngine(
         start(Batch(selection, null, null, { plugin.logger.info(it) }))
     }
 
+    fun validateQueue(target: World, source: World) {
+        check(Bukkit.getWorld(target.uid) === target && Bukkit.getWorld(source.uid) === source)
+        val rule = checkNotNull(settings.rule(target))
+        check(settings.managedVanilla && rule.inactivity > 0 && source.matchesWorld(rule.reference))
+        check(rule.unclaim == 0L) { "Для разового прохода отключите отдельную очередь снятия приватов" }
+        check(providersReady()) { "block_protection_unavailable" }
+        references.validate(target, source)
+        terrain.validate(target, source)
+    }
+
+    fun filterQueue(target: World, source: World, regions: List<SavedRegion>): QueueFilter =
+        QueueFilter(regions) { x, z ->
+            if (!insideQueueBorder(target, x, z) || !insideQueueBorder(source, x, z)) "outside_border"
+            else guards.claimRejection(target, x, z, settings.claimRadius, settings.requireLands, settings.requireWorldGuard)
+        }
+
+    fun inspect(filter: QueueFilter): CompletableFuture<Unit> = queue.submit({ !closed }, filter::step)
+
+    fun queued(plan: QueuePlan, index: Int, complete: (QueueResult) -> Unit) {
+        val id = plan.chunk(index)
+        val selection = Selection(plan.target, plan.reference, RegenArea.chunk(id.x, id.z))
+        start(Batch(selection, null, null, {}, queuedAt = plan.created, completion = complete))
+    }
+
+    fun pauseQueue() {
+        active?.takeIf { it.queuedAt != null }?.let {
+            it.cancelled = true
+            it.current?.interrupt()
+        }
+    }
+
+    private fun insideQueueBorder(world: World, x: Int, z: Int): Boolean {
+        val border = world.worldBorder
+        val center = border.center
+        return whollyInside(x, z, center.x, center.z, border.size)
+    }
+
     private fun start(batch: Batch) {
         check(!closed && !busy) { "Выполняется другое задание. /arcregen status" }
         batch.checkAuthority()
@@ -191,6 +228,7 @@ internal class RegenEngine(
     private inner class Batch(
         val selection: Selection, val owner: String?, val proof: Preview?, val reply: (String) -> Unit,
         immediate: Boolean = false, val repeatCommand: String? = null,
+        val queuedAt: Long? = null, val completion: ((QueueResult) -> Unit)? = null,
     ) {
         val actor = when (owner) {
             null, "console", "remote-console" -> null
@@ -285,7 +323,7 @@ internal class RegenEngine(
                     diff == null -> return@run finish("Нет результата сравнения")
                     else -> {
                         if (!previewOnly) {
-                            if (!selection.force && id !in touched && selection.area.clip(id) == Clip()) restored(id)
+                            if (queuedAt == null && !selection.force && id !in touched && selection.area.clip(id) == Clip()) restored(id)
                             pending.touch(id)
                         }
                         kept += diff.kept
@@ -317,6 +355,16 @@ internal class RegenEngine(
 
         private fun finish(failure: String? = null) {
             active = null
+            if (completion != null) {
+                if (failure != null) plugin.logger.warning(summary("Очередь остановлена ($failure)"))
+                completion.invoke(when {
+                    failure != null || cancelled -> QueueResult.HALT
+                    affected > 0 -> QueueResult.CHANGED
+                    "unchanged" in skips -> QueueResult.UNCHANGED
+                    else -> QueueResult.SKIPPED
+                })
+                return
+            }
             val state = when {
                 failure != null -> "Ошибка ($failure)"
                 cancelled -> "Отменено"
@@ -360,7 +408,7 @@ internal class RegenEngine(
         private val policy = settings.rule(target)
         var allowedClaims: ClaimStatus? = null
             private set
-        private val expireContainers = policy?.expireContainers == true && policy.inactivity > 0
+        private val expireContainers = batch.queuedAt == null && policy?.expireContainers == true && policy.inactivity > 0
         private var preserved: Set<Int>? = null
         private val originals = mutableMapOf<Int, Container>()
         private val signs = mutableMapOf<Int, Sign>()
@@ -610,7 +658,7 @@ internal class RegenEngine(
                     ?.let { error(it) }
                 checkInactivity()
             }
-            if (batch.owner == null) check(target.isChunkLoaded(id.x, id.z)) { "chunk_unavailable" }
+            if (batch.owner == null && batch.queuedAt == null) check(target.isChunkLoaded(id.x, id.z)) { "chunk_unavailable" }
             loading = target.getChunkAtAsync(id.x, id.z, false)
         }
 
@@ -619,7 +667,7 @@ internal class RegenEngine(
         private fun readyTarget(): Chunk? {
             val chunk = checkNotNull(destination)
             if (loading == null && chunk.isLoaded) return chunk
-            check(batch.owner != null && written == 0) { "chunk_unavailable" }
+            check((batch.owner != null || batch.queuedAt != null) && written == 0) { "chunk_unavailable" }
             if (loading == null) requestTarget()
             val fresh = loadedTarget() ?: return null
             loading = null
@@ -643,6 +691,9 @@ internal class RegenEngine(
         }
 
         private fun checkBorders() {
+            if (batch.queuedAt != null) {
+                check(insideQueueBorder(target, id.x, id.z) && insideQueueBorder(source, id.x, id.z)) { "outside_border" }
+            }
             for (world in listOf(target, source)) {
                 val border = world.worldBorder
                 for (offset in listOf(0.5, 15.5)) {
@@ -652,6 +703,10 @@ internal class RegenEngine(
         }
 
         private fun checkInactivity() {
+            batch.queuedAt?.let {
+                check(wilderness.unchangedSince(id, it)) { "recent_activity" }
+                return
+            }
             wilderness.hold(id, policy?.inactivity ?: 0, System.currentTimeMillis())?.let { error(it.code) }
         }
 

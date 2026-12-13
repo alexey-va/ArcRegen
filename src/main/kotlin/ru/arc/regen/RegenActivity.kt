@@ -15,7 +15,7 @@ internal fun World.matchesWorld(value: String) = name == value || key.toString()
 internal fun findWorld(value: String) = Bukkit.getWorlds().singleOrNull { it.matchesWorld(value) }
 internal fun due(last: Long?, delay: Long, now: Long) = delay > 0 && last != null && now - last >= delay
 
-/** Only observed changes and confirmed releases can enter the queue. No region-file scan or implicit world creation. */
+/** Keep automatic activity tracking separate from an explicitly requested world pass. */
 internal class RegenActivity(
     private val plugin: JavaPlugin,
     private val tasks: LifecycleTaskScope,
@@ -26,6 +26,7 @@ internal class RegenActivity(
     private val wilderness = ActivityLedger(plugin.dataPath.resolve("wilderness"))
     private val unclaimed = ActivityLedger(plugin.dataPath.resolve("unclaimed"))
     val engine = RegenEngine(plugin, tasks, settings, terrain, references, wilderness, ::forget)
+    val worldQueue = WorldQueue(plugin, tasks, settings, wilderness, engine)
     private val early = mutableSetOf<ChunkId>()
     private var nextRelease = false
     private var cancelHint: ((ChunkId) -> Unit)? = null
@@ -40,13 +41,16 @@ internal class RegenActivity(
         plugin.server.pluginManager.registerEvents(PlayerBlockActivity(::activity), plugin)
         val token = tasks.token()
         val activity = wilderness.load().thenCombine(unclaimed.load()) { a, b -> a to b }
-        activity.thenCombine(references.read(settings.rules)) { ab, refs -> Triple(ab.first, ab.second, refs) }.whenComplete { saved, error ->
+        val startup = activity.thenCombine(references.read(settings.rules)) { ab, refs -> Triple(ab.first, ab.second, refs) }
+        startup.thenCombine(worldQueue.load()) { saved, queue -> saved to queue }.whenComplete { loaded, error ->
             tasks.runSync(token) {
                 if (error != null) return@runSync onFailure(error)
                 try {
+                    val (saved, queue) = loaded
                     references.reopen(saved.third, settings, terrain)
                     wilderness.start(saved.first)
                     unclaimed.start(saved.second)
+                    worldQueue.attach(queue)
                     if (settings.rules.any { it.unclaim > 0 } && plugin.server.pluginManager.isPluginEnabled("Lands")) {
                         landsListening = protectionRead(false) {
                             val release = LandsUnclaimListener(tasks) { worldId, x, z ->
@@ -126,6 +130,7 @@ internal class RegenActivity(
 
     private fun scan() {
         if (!ready || engine.busy || engine.manualPending) return
+        if (worldQueue.holdsAutomatic) return worldQueue.tick()
         val now = System.currentTimeMillis()
         nextRelease = !nextRelease
         for (release in listOf(nextRelease, !nextRelease)) {
@@ -178,6 +183,7 @@ internal class RegenActivity(
         // Hot unloads can leave live players outside our observation window.
         val clean = ready && plugin.server.isStopping
         ready = false
-        return CompletableFuture.allOf(engine.closeAsync(), wilderness.closeAsync(clean), unclaimed.closeAsync(clean), references.closeAsync())
+        return CompletableFuture.allOf(worldQueue.closeAsync(), engine.closeAsync(), wilderness.closeAsync(clean),
+            unclaimed.closeAsync(clean), references.closeAsync())
     }
 }

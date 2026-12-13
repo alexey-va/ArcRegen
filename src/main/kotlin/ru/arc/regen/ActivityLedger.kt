@@ -134,6 +134,13 @@ class ActivityLedger(root: Path, private val limit: Int = 100_000) {
 
     fun last(key: ChunkId): Long? = entries[key]
 
+    // The one-time queue may waive old history only. An eviction or an unclean
+    // restart can lose post-scan actions, so a newer coverage floor also vetoes it.
+    internal fun covers(world: UUID, instant: Long) = coverage[world]?.let { it < instant } == true
+
+    internal fun unchangedSince(key: ChunkId, instant: Long) =
+        covers(key.world, instant) && (last(key) ?: -1L) < instant
+
     fun forget(key: ChunkId) {
         checkRunning()
         if (entries.remove(key) != null) {

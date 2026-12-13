@@ -21,6 +21,25 @@ class ActivityLedgerTest : FunSpec({
 
     val month = 30L * 24 * 60 * 60 * 1000
 
+    test("a one-time pass waives old activity but keeps the timer and rejects later touches and lost coverage") {
+        withLedger(root, limit = 2) { ledger ->
+            ledger.unchangedSince(first, 150) shouldBe false
+            ledger.watch(world, 50)
+            ledger.touch(first, 149)
+            ledger.unchangedSince(first, 150) shouldBe true
+            ledger.unchangedSince(second, 150) shouldBe true
+            ledger.hold(first, month, 150)?.code shouldBe "recent_activity"
+            ledger.hold(second, month, 150)?.code shouldBe "history_warmup"
+            ledger.touch(first, 150)
+            ledger.unchangedSince(first, 150) shouldBe false
+            ledger.touch(second, 162)
+            ledger.touch(third, 163)
+            ledger.last(first) shouldBe null
+            ledger.unchangedSince(first, 150) shouldBe false
+            ledger.covers(world, 150) shouldBe false
+        }
+    }
+
     test("manual and scheduled eligibility starts after 30 full days and each click restarts only its chunk") {
         withLedger(root, limit = 2) { ledger ->
             ledger.watch(world, 50)
