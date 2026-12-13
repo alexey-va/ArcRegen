@@ -47,13 +47,19 @@ data class TerrainDiff(
             val containers = mutableListOf<Change<BlockData>>()
             var skipped = 0
             // The low two bits of each coordinate select a block in its 4x4x4 biome cell.
-            val fixedCells = preserved.mapTo(mutableSetOf()) { it and 0x333.inv() }
+            val fixed = preserved.toMutableSet()
+            val states = SnapshotBlocks.open(before, source, bottom, top)
             for (y in bottom until top) for (x in clip.x1..clip.x2) for (z in clip.z1..clip.z2) {
+                if (states?.same(x, y, z) == true) continue
                 val a = before.getBlockData(x, y, z)
                 val b = source.getBlockData(x, y, z)
-                if (a != b && preserved.isNotEmpty() && tileKey(x, y, z) in preserved) {
+                if (a == b) continue
+                // A sign-to-container transition needs both kinds of tile data. Leave it
+                // and any future chest partner intact, just like other unsupported edits.
+                if (SignEdits.isSign(a.material) && ContainerEdits.isContainer(b.material)) fixed.add(tileKey(x, y, z))
+                if (tileKey(x, y, z) in fixed) {
                     skipped++
-                } else if (a != b) {
+                } else {
                     check(!naturalSculk(a.material) && !naturalSculk(b.material)) { "block_entity" }
                     check(blocks.size + containers.size < settings.maxBlocks) { "block_change_limit" }
                     val change = Change(x, y, z, a, b)
@@ -61,7 +67,11 @@ data class TerrainDiff(
                         containers.add(change)
                     } else blocks.add(change)
                 }
-                if ((x or y or z) and 3 == 0 && clip.containsCell(x, z) && tileKey(x, y, z) !in fixedCells) {
+            }
+            // Biomes may differ even when every block in the cell is identical.
+            val fixedCells = fixed.mapTo(mutableSetOf()) { it and 0x333.inv() }
+            for (y in bottom until top step 4) for (x in 0..15 step 4) for (z in 0..15 step 4) {
+                if (clip.containsCell(x, z) && tileKey(x, y, z) !in fixedCells) {
                     val old = before.getBiome(x, y, z)
                     val fresh = source.getBiome(x, y, z)
                     if (old.key != fresh.key) {
@@ -71,7 +81,7 @@ data class TerrainDiff(
                 }
             }
             if (containers.isEmpty()) return TerrainDiff(blocks, biomes, protectedTiles = skipped)
-            return planContainers(blocks, biomes, containers, clip, preserved).copy(protectedTiles = skipped)
+            return planContainers(blocks, biomes, containers, clip, fixed).copy(protectedTiles = skipped)
         }
 
         // Both existing and future double chests must stay together. A pair straddling a

@@ -4,8 +4,11 @@ import org.bukkit.Bukkit
 import org.bukkit.Chunk
 import org.bukkit.ChunkSnapshot
 import org.bukkit.Location
+import org.bukkit.Material
 import org.bukkit.World
 import org.bukkit.block.Container
+import org.bukkit.block.Sign
+import org.bukkit.block.data.BlockData
 import org.bukkit.plugin.java.JavaPlugin
 import org.bukkit.util.BoundingBox
 import ru.arc.core.BoundedAsyncExecutor
@@ -39,6 +42,15 @@ internal class RegenEngine(
     private val tickets = PaperChunkTicketRegistry(plugin)
     private val worker = BoundedAsyncExecutor("arcregen-compare", capacity = 1)
     private val queue = BudgetedTaskQueue(scope, maximumSteps = 256, maximumNanos = settings.tickNanos, maximumPending = 1)
+    private val fawe = plugin.server.pluginManager.getPlugin("FastAsyncWorldEdit")?.takeIf { it.isEnabled }
+        ?.takeIf {
+            runCatching {
+                Class.forName("com.fastasyncworldedit.core.Fawe", false, javaClass.classLoader)
+                FaweTerrain.prepare(plugin.server.worlds.first())
+            }.onFailure { error ->
+                plugin.logger.log(Level.WARNING, "FAWE unavailable, using Bukkit terrain writes", error)
+            }.isSuccess
+        }
     private var active: Batch? = null
     private val pending = Confirmations()
     private var closed = false
@@ -179,6 +191,7 @@ internal class RegenEngine(
         }
         val ignoredPlayer = actor?.takeIf { selection.force || selection.radius }
         val previewOnly = owner != null && proof == null && !immediate
+        val quickForce = selection.force && repeatCommand != null
         fun checkAuthority() {
             if (actor == null) return
             val player = Bukkit.getPlayer(actor)
@@ -255,6 +268,10 @@ internal class RegenEngine(
                         }
                         return@run finish("${id.x} ${id.z} — ${code ?: failure.javaClass.simpleName}")
                     }
+                    quickForce && previewOnly -> {
+                        approved[id] = checkNotNull(job.digest)
+                        claims[id] = checkNotNull(job.allowedClaims)
+                    }
                     diff == null -> return@run finish("Нет результата сравнения")
                     else -> {
                         if (!previewOnly) {
@@ -280,7 +297,9 @@ internal class RegenEngine(
                         }
                     }
                 }
-                if (done == total) finish() else scope.runLater(1L, ::next)
+                // submit() never runs the next job inline. Share the queue's remaining tick
+                // budget instead of inserting two idle scheduler turns between every chunk.
+                if (done == total) finish() else next()
             }
         }
 
@@ -334,6 +353,8 @@ internal class RegenEngine(
         private val expireContainers = policy?.expireContainers == true && policy.inactivity > 0
         private var preserved: Set<Int>? = null
         private val originals = mutableMapOf<Int, Container>()
+        private val signs = mutableMapOf<Int, Sign>()
+        private var approval: ForceApproval? = null
         private val inventories = linkedMapOf<Int, ByteArray>()
         var containers = 0
             private set
@@ -344,6 +365,7 @@ internal class RegenEngine(
         var reverted = 0
         private var stopped: Throwable? = null
         private var undoIndex = -1
+        private var failedBatch = Int.MAX_VALUE
         var result: TerrainDiff? = null
         var digest: String? = null
         private var loading: CompletableFuture<Chunk>? = null
@@ -404,7 +426,11 @@ internal class RegenEngine(
             }
             val diff = checkNotNull(result)
             if (protectionRead(false) {
-                    process(chunk, diff, undoIndex, write = true, undo = true)
+                    // Closing a failed FAWE session can flush a subset. Never rewrite a position
+                    // which is still at its original state, or an unrelated third state.
+                    if (undoIndex < failedBatch || !unchanged(chunk, diff.blocks[undoIndex])) {
+                        process(chunk, diff, undoIndex, write = true, undo = true)
+                    }
                     true
                 }) reverted++
             if (--undoIndex >= 0) return false
@@ -429,10 +455,24 @@ internal class RegenEngine(
                     requestTarget()
                 }
                 destination = loadedTarget() ?: return false
-                if (batch.selection.force) preserved = preservedTiles(checkNotNull(destination), expireContainers)
+                if (batch.selection.force) preserved = guards.preserved(checkNotNull(destination), expireContainers)
                 checkTarget()
-                snapshot = checkNotNull(destination).getChunkSnapshot(false, true, false)
+                checkedTick = Bukkit.getCurrentTick()
                 loading = null
+                if (batch.quickForce) approval = ForceApproval(checkNotNull(destination), expireContainers, checkNotNull(preserved))
+            }
+            if (reading == null && comparing == null && result == null) {
+                val chunk = readyTarget() ?: return false
+                if (batch.quickForce) {
+                    if (checkedTick != Bukkit.getCurrentTick()) {
+                        checkTarget()
+                        checkedTick = Bukkit.getCurrentTick()
+                    }
+                    digest = checkNotNull(approval).step(chunk) ?: return false
+                    if (batch.previewOnly) return true
+                    check(batch.proof?.approved?.get(id) == digest) { "containers_changed" }
+                }
+                snapshot = chunk.getChunkSnapshot(false, true, false)
                 reading = readReference(source, id.x, id.z, batch.selection.force, expireContainers) {
                     !closed && active === batch && batch.current === this && work?.isDone == false &&
                         Bukkit.getWorld(batch.selection.source) === source
@@ -452,10 +492,10 @@ internal class RegenEngine(
                 val top = target.maxHeight
                 val window = clip
                 val includeContainers = expireContainers
-                val recalculate = batch.repeatCommand != null && batch.selection.force
+                val detailed = batch.owner != null && !batch.quickForce && (batch.proof != null || batch.previewOnly)
                 comparing = worker.submit {
                     val diff = TerrainDiff.compare(a, b, bottom, top, settings, window, includeContainers, fixed)
-                    diff to diff.digest(recalculate)
+                    diff to if (detailed) diff.digest() else ""
                 }
                 return false
             }
@@ -477,7 +517,7 @@ internal class RegenEngine(
                 process(chunk, diff, verified++, false)
                 return false
             }
-            if (written == 0) {
+            if (written == 0 && !batch.quickForce) {
                 if (inventories.isNotEmpty()) {
                     val hash = MessageDigest.getInstance("SHA-256")
                     inventories.values.forEach(hash::update)
@@ -496,7 +536,21 @@ internal class RegenEngine(
             }
             // Finish ordinary terrain and biomes first. Never yield between the two
             // halves of a chest or prolong a small inventory write across server ticks.
-            if (written < diff.containerStart) {
+            val end = if (fawe?.isEnabled == true) batchEnd(diff.blocks, written) else written
+            if (end > written) {
+                // Recheck the actor, provider and exact current data for every position immediately
+                // before this indivisible write. Tile edits always take their own snapshot path.
+                for (i in written until end) process(chunk, diff, i, false)
+                val start = written
+                failedBatch = start
+                written = end
+                try {
+                    FaweTerrain.write(chunk, diff.blocks, start, end)
+                } catch (failure: LinkageError) {
+                    throw IllegalStateException("FAWE API mismatch", failure)
+                }
+                failedBatch = Int.MAX_VALUE
+            } else if (written < diff.containerStart) {
                 process(chunk, diff, written, true)
                 written++
             } else {
@@ -590,6 +644,22 @@ internal class RegenEngine(
                 check(block.blockData == change.before) { "changed_during_work" }
                 check(!guards.isProtected(target, block.x, block.y, block.z)) { "protected_block" }
                 if (!tile) {
+                    if (SignEdits.isSign(diff.blocks[index].before.material)) {
+                        check(batch.selection.force) { "block_entity" }
+                        if (undo) SignEdits.restore(block, change.after, checkNotNull(signs[index]))
+                        else {
+                            val original = SignEdits.capture(block)
+                            val hash = SignEdits.fingerprint(original)
+                            checkApproved(change, hash)
+                            if (!write) inventories[index] = hash
+                            else {
+                                check(hash.contentEquals(inventories[index])) { "changed_during_work" }
+                                signs[index] = original
+                                SignEdits.replace(block, change.after, original)
+                            }
+                        }
+                        return
+                    }
                     if (write) block.setBlockData(change.after, false)
                     return
                 }
@@ -601,7 +671,9 @@ internal class RegenEngine(
                 }?.let { error(it) }
                 if (!write) {
                     ContainerEdits.capture(block)?.let {
-                        inventories[index] = ContainerEdits.fingerprint(it)
+                        val hash = ContainerEdits.fingerprint(it)
+                        checkApproved(change, hash)
+                        inventories[index] = hash
                         containers++
                     }
                 } else if (undo) {
@@ -624,6 +696,13 @@ internal class RegenEngine(
                 if (write) block.biome = change.after
             }
         }
+
+        private fun unchanged(chunk: Chunk, c: Change<BlockData>) = chunk.getBlock(c.x, c.y, c.z).blockData == c.before
+
+        private fun checkApproved(change: Change<BlockData>, hash: ByteArray) {
+            val key = tileKey(change.x, change.y, change.z)
+            check(approval?.matches(key, change.before, hash) != false) { "containers_changed" }
+        }
     }
 
     private companion object {
@@ -642,7 +721,8 @@ internal class RegenEngine(
             "block_entity", "reference_block_entity" -> "Блоки с данными"
             "container_boundary" -> "Сундук на границе"
             "container_viewed" -> "Открытый контейнер"
-            "containers_changed" -> "Изменились контейнеры"
+            "containers_changed" -> "Изменились контейнеры или таблички"
+            "sign_unavailable", "sign_protected" -> "Защищённая табличка"
             "reference_unavailable" -> "Не загрузился эталон"
             "chunk_unavailable" -> "Не загрузился чанк мира"
             "container_unavailable" -> "Недоступный контейнер"
@@ -655,8 +735,40 @@ internal class RegenEngine(
             "lands_claim", "worldguard_region", "block_entity", "reference_block_entity",
             "protected_entity", "protected_block", "protected_biome", "player_nearby", "actor_position",
             "activity", "claims_changed", "recent_activity", "history_warmup", "container_boundary", "container_viewed",
-            "container_unavailable", "containers_changed", "changed_after_preview", "changed_during_work", "outside_border",
+            "container_unavailable", "containers_changed", "sign_unavailable", "sign_protected",
+            "changed_after_preview", "changed_during_work", "outside_border",
             "not_generated", "chunk_unavailable", "reference_unavailable", "block_change_limit", "biome_change_limit",
         )
+    }
+}
+
+// Small edits cost less through Bukkit. The queue checks its clock between bounded batches.
+internal fun batchEnd(changes: List<Change<BlockData>>, start: Int): Int {
+    if (changes.size - start < 32) return start
+    var end = start
+    while (end < changes.size && end - start < 256) {
+        val c = changes[end]
+        if (c.before.material !in batchTypes || c.after.material !in batchTypes) break
+        end++
+    }
+    return if (end - start >= 32) end else start
+}
+
+// Section writes bypass vanilla's point-of-interest bookkeeping. Only batch known terrain
+// and plain building blocks. Workstations, portals, fluids and tile states stay on Bukkit.
+private val batchTypes = java.util.EnumSet.of(
+    Material.AIR, Material.CAVE_AIR, Material.VOID_AIR, Material.STONE, Material.GRANITE, Material.DIORITE,
+    Material.ANDESITE, Material.COBBLESTONE, Material.MOSSY_COBBLESTONE, Material.STONE_BRICKS,
+    Material.DEEPSLATE, Material.COBBLED_DEEPSLATE, Material.TUFF, Material.CALCITE, Material.BEDROCK,
+    Material.GRASS_BLOCK, Material.DIRT, Material.COARSE_DIRT, Material.ROOTED_DIRT, Material.PODZOL,
+    Material.SAND, Material.RED_SAND, Material.SANDSTONE, Material.RED_SANDSTONE, Material.GRAVEL,
+    Material.CLAY, Material.MUD, Material.MOSS_BLOCK, Material.SNOW_BLOCK, Material.ICE, Material.PACKED_ICE,
+    Material.NETHERRACK, Material.END_STONE, Material.TERRACOTTA, Material.GLASS, Material.BRICKS,
+).apply {
+    Material.entries.filterTo(this) { material ->
+        val name = material.name
+        !name.startsWith("LEGACY_") && (name.endsWith("_ORE") || name.endsWith("_CONCRETE") ||
+            name.endsWith("_PLANKS") || name.endsWith("_WOOL") || name.endsWith("_LOG") ||
+            name.endsWith("_TERRACOTTA") || name.endsWith("_STAINED_GLASS"))
     }
 }

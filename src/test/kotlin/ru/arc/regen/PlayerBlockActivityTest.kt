@@ -46,7 +46,7 @@ class PlayerBlockActivityTest : FunSpec({
         }
     }
 
-    test("replacing or breaking a container invalidates even the admin's own pending force") {
+    test("replacing or breaking containers and signs invalidates even the admin's own pending force") {
         MockBukkitTestRuntime.open().use { paper ->
             val world = paper.addSimpleWorld("vanilla")
             val player = paper.addPlayer("Builder")
@@ -65,7 +65,10 @@ class PlayerBlockActivityTest : FunSpec({
             every { place.blockPlaced } returns block
             every { place.blockReplacedState } returns old
             listener.place(place)
-            actors shouldBe listOf(player.uniqueId, null, null)
+            block.type = Material.OAK_SIGN
+            listener.destroy(BlockBreakEvent(block, player))
+            listener.sign(mockk { every { this@mockk.block } returns block })
+            actors shouldBe listOf(player.uniqueId, null, null, null, null)
         }
     }
 

@@ -6,19 +6,44 @@ import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import org.bukkit.ChunkSnapshot
 import org.bukkit.Material
 import org.bukkit.World
 import org.bukkit.block.Block
+import org.bukkit.block.Biome
 import org.bukkit.block.BlockFace
 import org.bukkit.block.Chest
 import org.bukkit.block.Container
 import org.bukkit.block.data.BlockData
 import org.bukkit.block.data.type.Chest as ChestData
+import org.bukkit.configuration.file.YamlConfiguration
 import org.bukkit.entity.HumanEntity
 import org.bukkit.inventory.Inventory
 import ru.arc.paper.testing.MockBukkitTestRuntime
 
 class ContainerEditsTest : FunSpec({
+    test("a sign on the site of a future double chest preserves both halves and the biome cell") {
+        MockBukkitTestRuntime.open().use {
+            val air = data(Material.AIR)
+            val sign = data(Material.OAK_WALL_SIGN)
+            val left = chestData(Material.CHEST, ChestData.Type.LEFT, BlockFace.NORTH)
+            val right = chestData(Material.CHEST, ChestData.Type.RIGHT, BlockFace.NORTH)
+            fun snapshot(source: Boolean) = mockk<ChunkSnapshot> {
+                every { x } returns 0
+                every { z } returns 0
+                every { getBlockData(any(), any(), any()) } returns air
+                every { getBlockData(0, 0, 0) } returns if (source) left else sign
+                every { getBlockData(1, 0, 0) } returns if (source) right else air
+                every { getBiome(0, 0, 0) } returns if (source) Biome.PLAINS else Biome.DESERT
+            }
+            val settings = RegenSettings.read(YamlConfiguration().apply { loadFromString("worlds: []") })
+            val diff = TerrainDiff.compare(snapshot(false), snapshot(true), 0, 4, settings, Clip(0, 0, 3, 3), true)
+            diff.protectedTiles shouldBe 1
+            diff.kept shouldBe 1
+            diff.size shouldBe 0
+        }
+    }
+
     test("expiry is limited to the runtime version with verified no-drop replacement") {
         ContainerEdits.supportsExpiry("1.21.11") shouldBe true
         ContainerEdits.supportsExpiry("26.3") shouldBe false

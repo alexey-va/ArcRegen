@@ -12,6 +12,7 @@ import org.bukkit.Chunk
 import org.bukkit.Material
 import org.bukkit.World
 import org.bukkit.block.Container
+import org.bukkit.block.Sign
 import org.bukkit.entity.AbstractVillager
 import org.bukkit.entity.ArmorStand
 import org.bukkit.entity.Display
@@ -70,6 +71,39 @@ class ChunkGuards internal constructor(private val lands: ClaimGuard, private va
         world: World, x: Int, z: Int, claimRadius: Int, requireLands: Boolean, requireWorldGuard: Boolean,
     ): ClaimStatus = readClaims(world, x, z, claimRadius, requireLands, requireWorldGuard, withFingerprint = true)
 
+    private fun removable(sign: Sign) = SignEdits.removable(sign) &&
+        !protectionRead(true) { lands.serviceSign(sign) } &&
+        !isProtected(sign.world, sign.x, sign.y, sign.z)
+
+    fun preserved(chunk: Chunk, allowContainers: Boolean): Set<Int> {
+        val fixed = preservedTiles(chunk, allowContainers, ::removable).toMutableSet()
+        val world = chunk.world
+        // A shop sign may be attached to a chest just across the edge. Never pull an
+        // unloaded neighbour into memory to check this. Keep its potential storage instead.
+        fun edge(dx: Int, dz: Int) {
+            val x = chunk.x + dx
+            val z = chunk.z + dz
+            if (!world.isChunkLoaded(x, z)) {
+                if (allowContainers) for (state in chunk.getTileEntities(false)) {
+                    if (state is Container && ((state.x + dx) shr 4) == x && ((state.z + dz) shr 4) == z)
+                        fixed.add(tileKey(state.x, state.y, state.z))
+                }
+                return
+            }
+            val adjacent = world.getChunkAt(x, z, false)
+            for (state in adjacent.getTileEntities({ block ->
+                ((block.x - dx) shr 4) == chunk.x && ((block.z - dz) shr 4) == chunk.z && SignEdits.isSign(block.type)
+            }, false)) {
+                if (state is Sign && !removable(state)) fixed.addAll(SignEdits.supportKeys(state, chunk.x, chunk.z))
+            }
+        }
+        edge(-1, 0)
+        edge(1, 0)
+        edge(0, -1)
+        edge(0, 1)
+        return fixed
+    }
+
     private fun readClaims(
         world: World, x: Int, z: Int, claimRadius: Int, requireLands: Boolean, requireWorldGuard: Boolean,
         withFingerprint: Boolean,
@@ -108,7 +142,7 @@ class ChunkGuards internal constructor(private val lands: ClaimGuard, private va
             readClaims(world, x, z, claimRadius, requireLands, requireWorldGuard, allowedClaims != null)
                 .blockingReason(allowedClaims)?.let { return it }
             if (allowedClaims != null && preserved != null) {
-                if (preservedTiles(chunk, allowContainers) != preserved) return "changed_during_work"
+                if (preserved(chunk, allowContainers) != preserved) return "changed_during_work"
             } else if (hasProtectedTiles(chunk, allowContainers)) return "block_entity"
             if (chunk.entities.any(::protectedEntity)) return "protected_entity"
             null
@@ -136,9 +170,16 @@ internal fun tileKey(x: Int, y: Int, z: Int) = (y shl 8) or ((x and 15) shl 4) o
 
 // Force can bypass claim ownership, never copy or discard unsupported block-entity data.
 // In particular, the Lands main block is a bell above a barrel containing land storage.
-internal fun preservedTiles(chunk: Chunk, allowContainers: Boolean): Set<Int> = buildSet {
+internal fun preservedTiles(
+    chunk: Chunk, allowContainers: Boolean, removable: ((Sign) -> Boolean)? = null,
+): Set<Int> = buildSet {
     for (state in chunk.getTileEntities(false)) {
         if (allowContainers && state is Container && ContainerEdits.isContainer(state.type)) continue
+        // Only a confirmed restore may remove an ordinary sign. Never copy a reference sign's data.
+        if (state is Sign && removable != null) {
+            if (removable(state)) continue
+            addAll(SignEdits.supportKeys(state))
+        }
         add(tileKey(state.x, state.y, state.z))
         if (state.type == Material.BELL) add(tileKey(state.x, state.y - 1, state.z))
     }
@@ -146,6 +187,7 @@ internal fun preservedTiles(chunk: Chunk, allowContainers: Boolean): Set<Int> = 
 
 internal fun interface ClaimGuard {
     fun status(world: World, x: Int, z: Int, radius: Int, required: Boolean, withFingerprint: Boolean): ClaimStatus
+    fun serviceSign(sign: Sign): Boolean = false
 }
 
 private class OptionalClaimGuard(
@@ -159,6 +201,8 @@ private class OptionalClaimGuard(
     private var seen = false
     private var provider: Plugin? = null
     private var guard: ClaimGuard? = null
+
+    override fun serviceSign(sign: Sign): Boolean = guard?.serviceSign(sign) ?: seen
 
     override fun status(world: World, x: Int, z: Int, radius: Int, required: Boolean, withFingerprint: Boolean): ClaimStatus {
         return protectionRead(failure) {
@@ -205,6 +249,16 @@ internal class LandsClaims(
         val landWorld = lands.getWorld(world) ?: return null
         if (!readable(world, landWorld) || health?.locked(landWorld, x, z) == true) return null
         return landWorld.getLandByUnloadedChunk(x, z) != null
+    }
+
+    // Rental signs can be registered externally without PDC or a special component.
+    // In a claimed chunk a missing loaded container cannot attest that a sign is ordinary.
+    override fun serviceSign(sign: Sign): Boolean {
+        val landWorld = lands.getWorld(sign.world) ?: return true
+        val x = sign.x shr 4
+        val z = sign.z shr 4
+        val container = landWorld.getContainer(x, z) ?: return landWorld.getLandByUnloadedChunk(x, z) != null
+        return container.getLandBlock(null, sign.x, sign.y, sign.z) != null
     }
 
     override fun status(world: World, x: Int, z: Int, radius: Int, required: Boolean, withFingerprint: Boolean): ClaimStatus {

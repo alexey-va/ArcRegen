@@ -15,6 +15,9 @@ import org.bukkit.Material
 import org.bukkit.World
 import org.bukkit.block.BlockState
 import org.bukkit.block.Container
+import org.bukkit.block.Sign
+import org.bukkit.block.data.type.WallSign
+import org.bukkit.block.BlockFace
 import org.bukkit.entity.ArmorStand
 import org.bukkit.entity.Entity
 import org.bukkit.entity.ItemFrame
@@ -126,6 +129,18 @@ class ChunkGuardsTest : FunSpec({
 
             every { integration.getWorld(target) } returns landWorld
             normal() shouldBe null
+            val rental = mockk<Sign> {
+                every { world } returns target
+                every { this@mockk.x } returns -260
+                every { this@mockk.z } returns 375
+                every { y } returns 68
+            }
+            val landContainer = mockk<me.angeschossen.lands.api.land.Container>()
+            every { landWorld.getContainer(-17, 23) } returns landContainer
+            every { landContainer.getLandBlock(null, -260, 68, 375) } returns mockk()
+            lands.serviceSign(rental) shouldBe true
+            every { landContainer.getLandBlock(null, -260, 68, 375) } returns null
+            lands.serviceSign(rental) shouldBe false
             every { landWorld.world } returns mockk<World>()
             normal() shouldBe "lands_unavailable"
             every { landWorld.world } returns target
@@ -248,6 +263,36 @@ class ChunkGuardsTest : FunSpec({
         }
     }
 
+    test("a shop on the adjacent edge shields its supporting chest without loading a missing neighbour") {
+        guardScenario { _, chunk, world, guards ->
+            val chest = mockk<Container> {
+                every { x } returns -1
+                every { y } returns 70
+                every { z } returns 5
+                every { type } returns Material.CHEST
+            }
+            every { chunk.getTileEntities(false) } returns arrayOf<BlockState>(chest)
+            guards.preserved(chunk, true) shouldBe setOf(tileKey(-1, 70, 5))
+            verify(exactly = 0) { world.getChunkAt(any<Int>(), any<Int>(), any<Boolean>()) }
+            val sign = mockk<Sign> {
+                every { x } returns 0
+                every { y } returns 70
+                every { z } returns 5
+                every { isPlaced } returns true
+                every { type } returns Material.OAK_WALL_SIGN
+                every { persistentDataContainer } returns mockk { every { isEmpty } returns false }
+                every { blockData } returns mockk<WallSign> { every { facing } returns BlockFace.EAST }
+            }
+            val neighbor = mockk<Chunk>()
+            every { world.isChunkLoaded(0, 0) } returns true
+            every { world.getChunkAt(0, 0, false) } returns neighbor
+            every { neighbor.getTileEntities(any(), false) } returns listOf(sign)
+            guards.preserved(chunk, true) shouldBe setOf(tileKey(-1, 70, 5))
+            every { neighbor.getTileEntities(any(), false) } returns emptyList()
+            guards.preserved(chunk, true) shouldBe emptySet<Int>()
+        }
+    }
+
     test("block entities and player possessions keep the whole chunk out of regeneration") {
         guardScenario { _, chunk, _, guards ->
             val tile = mockk<BlockState>()
@@ -316,6 +361,7 @@ private fun guardScenario(scenario: (MockBukkitTestRuntime, Chunk, World, ChunkG
             val target = mockk<World> {
                 every { uid } returns worldId
                 every { players } returns emptyList()
+                every { isChunkLoaded(any<Int>(), any<Int>()) } returns false
             }
             val chunk = mockk<Chunk> {
                 every { world } returns target

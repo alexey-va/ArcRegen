@@ -1,6 +1,7 @@
 package ru.arc.regen
 
 import io.papermc.paper.event.player.PlayerPickBlockEvent
+import org.bukkit.Material
 import org.bukkit.World
 import org.bukkit.block.Block
 import org.bukkit.block.BlockState
@@ -25,17 +26,19 @@ import java.util.UUID
 
 /** Track the affected block rather than the player's position. There is no movement or hopper listener. */
 internal class PlayerBlockActivity(private val touch: (World, Int, Int, UUID?) -> Unit) : Listener {
+    private fun sensitive(type: Material) = ContainerEdits.isContainer(type) || SignEdits.isSign(type)
+
     private fun block(block: Block, actor: UUID?) =
-        touch(block.world, block.x, block.z, actor?.takeUnless { ContainerEdits.isContainer(block.type) })
+        touch(block.world, block.x, block.z, actor?.takeUnless { sensitive(block.type) })
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun place(event: BlockPlaceEvent) {
         if (!event.canBuild()) return
         if (event is BlockMultiPlaceEvent) {
             for (state in event.replacedBlockStates) {
-                block(state.block, event.player.uniqueId.takeUnless { ContainerEdits.isContainer(state.type) })
+                block(state.block, event.player.uniqueId.takeUnless { sensitive(state.type) })
             }
-        } else block(event.blockPlaced, event.player.uniqueId.takeUnless { ContainerEdits.isContainer(event.blockReplacedState.type) })
+        } else block(event.blockPlaced, event.player.uniqueId.takeUnless { sensitive(event.blockReplacedState.type) })
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -48,7 +51,7 @@ internal class PlayerBlockActivity(private val touch: (World, Int, Int, UUID?) -
     fun fill(event: PlayerBucketFillEvent) = block(event.block, event.player.uniqueId)
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun sign(event: SignChangeEvent) = block(event.block, event.player.uniqueId)
+    fun sign(event: SignChangeEvent) = block(event.block, null)
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun harvest(event: PlayerHarvestBlockEvent) = block(event.harvestedBlock, event.player.uniqueId)
