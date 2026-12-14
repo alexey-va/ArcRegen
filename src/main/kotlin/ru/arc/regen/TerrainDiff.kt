@@ -4,8 +4,19 @@ import org.bukkit.ChunkSnapshot
 import org.bukkit.Material
 import org.bukkit.block.Biome
 import org.bukkit.block.data.BlockData
+import org.bukkit.block.data.type.Leaves
 import java.security.MessageDigest
 import java.util.HexFormat
+
+// Vanilla recalculates distance as neighbouring logs and leaves change. Keep decay, hydration,
+// player-placed leaves and every other state change in the diff.
+internal fun derivedLeafDistance(a: BlockData, b: BlockData): Boolean {
+    if (a !is Leaves || b !is Leaves || a.material != b.material || a.isPersistent || b.isPersistent) return false
+    if (a.distance == b.distance || a.distance >= a.maximumDistance || b.distance >= b.maximumDistance) return false
+    val normalized = a.clone() as Leaves
+    normalized.distance = b.distance
+    return normalized == b
+}
 
 /** Coordinates are local X/Z and absolute Y. Only immutable Paper snapshots cross threads. */
 data class Change<T>(val x: Int, val y: Int, val z: Int, val before: T, val after: T) {
@@ -66,6 +77,7 @@ data class TerrainDiff(
             before: ChunkSnapshot, source: ChunkSnapshot, bottom: Int, top: Int,
             settings: RegenSettings, clip: Clip = Clip(), expireContainers: Boolean = false,
             preserved: Set<Int> = emptySet(), tileTypes: Set<Material> = emptySet(), force: Boolean = false,
+            queued: Boolean = false,
         ): TerrainDiff {
             require(before.x == source.x && before.z == source.z && bottom < top && bottom % 4 == 0 && top % 4 == 0)
             val blocks = mutableListOf<Change<BlockData>>()
@@ -79,7 +91,7 @@ data class TerrainDiff(
                 if (states?.same(x, y, z) == true) continue
                 val a = before.getBlockData(x, y, z)
                 val b = source.getBlockData(x, y, z)
-                if (a == b) continue
+                if (a == b || (queued && derivedLeafDistance(a, b))) continue
                 // Paper may have the block (e.g. a bee nest) in the palette before its
                 // block entity is materialized. Never let it become a plain terrain edit.
                 val key = tileKey(x, y, z)

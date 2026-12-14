@@ -301,7 +301,11 @@ internal class RegenEngine(
                 done++
                 val diff = job.result
                 val code = failure?.message
-                if (job.written > job.reverted && failure != null) {
+                val rollback = job.queueRollback
+                if (rollback != null && failure != null && !cancelled && job.canSkipConflict(failure)) {
+                    plugin.logger.info("Queue skipped $id after terrain conflict, written=${job.written}, " +
+                        "reverted=${job.reverted}, alreadyOriginal=${rollback.original}, preserved=${rollback.changed}")
+                } else if (job.written > job.reverted && failure != null) {
                     plugin.logger.log(Level.WARNING,
                         "Restore interrupted at $id after ${job.written} edits, reverted=${job.reverted}, " +
                             "rollback=${job.undoBlocker ?: "incomplete"}", failure)
@@ -423,6 +427,8 @@ internal class RegenEngine(
         var reverted = 0
         var undoBlocker: String? = null
             private set
+        var queueRollback: QueueRollback? = null
+            private set
         private var stopped: Throwable? = null
         private var undoIndex = -1
         private var undoTiles: Set<Int> = emptySet()
@@ -447,6 +453,9 @@ internal class RegenEngine(
             if (written == 0) work?.cancel(false)
         }
 
+        fun canSkipConflict(failure: Throwable): Boolean =
+            queueRollback?.canSkip(failure, written, reverted, undoIndex < 0, undoBlocker != null) == true
+
         fun run(finish: (Throwable?) -> Unit) {
             val future = queue.submit({ !closed && active === batch }, ::step)
             work = future
@@ -468,6 +477,7 @@ internal class RegenEngine(
                 forwardStep()
             } catch (failure: Exception) {
                 if (written == 0) throw failure
+                if (batch.queuedAt != null && failure is TerrainConflict) queueRollback = QueueRollback(failure)
                 stopped = failure
                 undoIndex = written - 1
                 checkedTick = null
@@ -502,17 +512,39 @@ internal class RegenEngine(
             do {
                 if (diff.protectedAt(undoIndex, undoTiles)) {
                     undoBlocker = "protected_tile"
-                } else if (protectionRead(false) {
-                        // Failed FAWE sessions can flush a subset. Never overwrite an
-                        // unchanged position or an unrelated third state.
-                        if (undoIndex < failedBatch || !unchanged(chunk, diff.blocks[undoIndex])) {
-                            process(chunk, diff, undoIndex, write = true, undo = true)
-                        }
-                        true
-                    }) reverted++
+                } else try {
+                    if (undoPosition(chunk, diff)) reverted++
+                } catch (failure: Exception) {
+                    recordUndoFailure(failure)
+                } catch (failure: LinkageError) {
+                    recordUndoFailure(failure)
+                }
             } while (--undoIndex >= start)
             if (undoIndex >= 0) return false
             if (diff.biomes.isNotEmpty()) target.refreshChunk(id.x, id.z)
+            return true
+        }
+
+        private fun recordUndoFailure(failure: Throwable) {
+            if (undoBlocker != null) return
+            undoBlocker = "edit=$undoIndex, ${failure.javaClass.simpleName}"
+            plugin.logger.log(Level.WARNING, "Rollback refused at $id, $undoBlocker", failure)
+        }
+
+        private fun undoPosition(chunk: Chunk, diff: TerrainDiff): Boolean {
+            val rollback = queueRollback
+            if (rollback != null && undoIndex < diff.blocks.size) {
+                val change = diff.blocks[undoIndex]
+                val block = chunk.getBlock(change.x, change.y, change.z)
+                check(!guards.isProtected(target, block.x, block.y, block.z)) { "protected_block" }
+                return rollback.undo(change, { block.blockData }) {
+                    process(chunk, diff, undoIndex, write = true, undo = true)
+                }
+            }
+            // Failed FAWE sessions can flush a subset. Leave untouched positions alone.
+            if (undoIndex < failedBatch || !unchanged(chunk, diff.blocks[undoIndex])) {
+                process(chunk, diff, undoIndex, write = true, undo = true)
+            }
             return true
         }
 
@@ -571,9 +603,10 @@ internal class RegenEngine(
                 val window = clip
                 val includeContainers = expireContainers
                 val force = batch.selection.force
+                val queued = batch.queuedAt != null
                 val detailed = batch.owner != null && !batch.quickForce && (batch.proof != null || batch.previewOnly)
                 comparing = worker.submit {
-                    val diff = TerrainDiff.compare(a, b, bottom, top, settings, window, includeContainers, fixed, tileTypes, force)
+                    val diff = TerrainDiff.compare(a, b, bottom, top, settings, window, includeContainers, fixed, tileTypes, force, queued)
                     diff to if (detailed) diff.digest() else ""
                 }
                 return false
@@ -733,7 +766,10 @@ internal class RegenEngine(
                 val change = (if (tile) diff.containers[index - diff.containerStart] else diff.blocks[index]).direction(undo)
                 val block = chunk.getBlock(change.x, change.y, change.z)
                 check(actorBounds?.touchesBlock(block.x, block.y, block.z) != true) { "actor_position" }
-                check(block.blockData == change.before) { "changed_during_work" }
+                if (block.blockData != change.before) {
+                    if (!tile && !undo) throw TerrainConflict()
+                    error("changed_during_work")
+                }
                 check(!guards.isProtected(target, block.x, block.y, block.z)) { "protected_block" }
                 if (!tile) {
                     if (SignEdits.isSign(diff.blocks[index].before.material)) {

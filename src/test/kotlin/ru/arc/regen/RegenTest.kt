@@ -6,6 +6,7 @@ import io.kotest.matchers.shouldBe
 import org.bukkit.ChunkSnapshot
 import org.bukkit.Material
 import org.bukkit.block.Biome
+import org.bukkit.block.data.type.Leaves
 import org.bukkit.configuration.file.YamlConfiguration
 import ru.arc.paper.testing.MockBukkitTestRuntime
 import java.lang.reflect.Proxy
@@ -103,6 +104,34 @@ class RegenTest : FunSpec({
         change.direction(false) shouldBe change
         change.direction(true) shouldBe Change(1, -3, 5, "new", "old")
         change.direction(true).direction(true) shouldBe change
+    }
+
+    test("only the saved queue ignores distance differences between supported natural leaves") {
+        MockBukkitTestRuntime.open().use {
+            fun leaf(d: Int, type: Material = Material.SPRUCE_LEAVES) =
+                (type.createBlockData() as Leaves).apply { distance = d }
+            val live = leaf(2)
+            val reference = leaf(3)
+            fun image(data: Leaves) = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(ChunkSnapshot::class.java)) { _, method, _ ->
+                when (method.name) {
+                    "getX", "getZ" -> 0
+                    "getBlockData" -> data
+                    else -> error(method.name)
+                }
+            } as ChunkSnapshot
+            fun diff(queued: Boolean) = TerrainDiff.compare(image(live), image(reference), 0, 4,
+                config(), Clip(0, 0, 0, 0), queued = queued)
+            diff(true).size shouldBe 0
+            diff(false).blocks.size shouldBe 4
+            live.distance shouldBe 2
+            derivedLeafDistance(live, leaf(7)) shouldBe false
+            derivedLeafDistance(leaf(7), reference) shouldBe false
+            derivedLeafDistance(live, leaf(3, Material.OAK_LEAVES)) shouldBe false
+            derivedLeafDistance(live, leaf(3).apply { isWaterlogged = true }) shouldBe false
+            derivedLeafDistance(live, leaf(3).apply { isPersistent = true }) shouldBe false
+            derivedLeafDistance(leaf(2).apply { isPersistent = true }, leaf(3).apply { isPersistent = true }) shouldBe false
+            derivedLeafDistance(live, Material.AIR.createBlockData()) shouldBe false
+        }
     }
 
     test("negative height, top corner, biome grid, limits and changed sculk") {
