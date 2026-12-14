@@ -62,6 +62,7 @@ internal class RegenEngine(
     private val pending = Confirmations()
     private var closed = false
     val busy get() = active != null
+    val queueBusy get() = active?.queuedAt != null
     val manualPending get() = pending.pending
     private var last = "—"
     private var lastBrief = "Заданий пока не было"
@@ -306,6 +307,11 @@ internal class RegenEngine(
                     plugin.logger.info("Queue skipped $id after terrain conflict, written=${job.written}, " +
                         "reverted=${job.reverted}, alreadyOriginal=${rollback.original}, preserved=${rollback.changed}")
                 } else if (job.written > job.reverted && failure != null) {
+                    if (queuedAt != null && !cancelled && job.canDefer(failure)) {
+                        plugin.logger.warning("Queue deferred $id, written=${job.written}, reverted=${job.reverted}, " +
+                            "cause=$code, rollback=${job.undoBlocker}")
+                        return@run finish(deferred = true)
+                    }
                     plugin.logger.log(Level.WARNING,
                         "Restore interrupted at $id after ${job.written} edits, reverted=${job.reverted}, " +
                             "rollback=${job.undoBlocker ?: "incomplete"}", failure)
@@ -313,6 +319,10 @@ internal class RegenEngine(
                 }
                 when {
                     cancelled -> return@run finish()
+                    // Legacy queues can restart at a partially edited chunk without a marker.
+                    // Keep it eligible even if the entity is already present on this visit.
+                    queuedAt != null && failure is LocalProtection && code == "protected_entity" ->
+                        return@run finish(deferred = true)
                     failure != null && code in SKIPS -> skip(checkNotNull(code))
                     failure != null -> {
                         if (failure.cause != null || failure !is IllegalStateException && failure !is IllegalArgumentException) {
@@ -357,12 +367,13 @@ internal class RegenEngine(
 
         private fun skip(code: String) { skips[code] = (skips[code] ?: 0) + 1 }
 
-        private fun finish(failure: String? = null) {
+        private fun finish(failure: String? = null, deferred: Boolean = false) {
             active = null
             if (completion != null) {
                 if (failure != null) plugin.logger.warning(summary("Очередь остановлена ($failure)"))
                 completion.invoke(when {
                     failure != null || cancelled -> QueueResult.HALT
+                    deferred -> QueueResult.DEFERRED
                     affected > 0 -> QueueResult.CHANGED
                     "unchanged" in skips -> QueueResult.UNCHANGED
                     else -> QueueResult.SKIPPED
@@ -427,6 +438,7 @@ internal class RegenEngine(
         var reverted = 0
         var undoBlocker: String? = null
             private set
+        private var undoFailed = false
         var queueRollback: QueueRollback? = null
             private set
         private var stopped: Throwable? = null
@@ -455,6 +467,9 @@ internal class RegenEngine(
 
         fun canSkipConflict(failure: Throwable): Boolean =
             queueRollback?.canSkip(failure, written, reverted, undoIndex < 0, undoBlocker != null) == true
+
+        fun canDefer(failure: Throwable): Boolean =
+            failure === stopped && canDeferPartial(failure, undoBlocker, undoFailed)
 
         fun run(finish: (Throwable?) -> Unit) {
             val future = queue.submit({ !closed && active === batch }, ::step)
@@ -526,7 +541,8 @@ internal class RegenEngine(
         }
 
         private fun recordUndoFailure(failure: Throwable) {
-            if (undoBlocker != null) return
+            if (undoFailed) return
+            undoFailed = true
             undoBlocker = "edit=$undoIndex, ${failure.javaClass.simpleName}"
             plugin.logger.log(Level.WARNING, "Rollback refused at $id, $undoBlocker", failure)
         }
@@ -756,8 +772,27 @@ internal class RegenEngine(
                 if ((0 until diff.size).any { diff.protectedAt(it, live) }) return@rejection false
                 preserved = live
                 true
-            }?.let { error(it) }
+            }?.let {
+                if (it in LocalProtection.reasons) throw LocalProtection(it)
+                error(it)
+            }
             if (!batch.selection.force) checkInactivity()
+        }
+
+        private fun checkBlock(x: Int, y: Int, z: Int, undo: Boolean, reason: String) {
+            if (!guards.isProtected(target, x, y, z)) return
+            // ArcCore also denies on service errors. Only classify the denial here, never
+            // grant a write. An unconfirmed veto cannot advance a queue as a normal skip.
+            if (!undo && batch.queuedAt != null) {
+                val confirmed = protectionRead(false) {
+                    plugin.server.servicesManager.getRegistrations(ArcBlockProtectionService::class.java).any {
+                        check(it.plugin.isEnabled)
+                        it.provider.isProtected(target.uid, x, y, z)
+                    }
+                }
+                check(confirmed) { "block_protection_unavailable" }
+            }
+            error(reason)
         }
 
         private fun process(chunk: Chunk, diff: TerrainDiff, index: Int, write: Boolean, undo: Boolean = false) {
@@ -770,7 +805,7 @@ internal class RegenEngine(
                     if (!tile && !undo) throw TerrainConflict()
                     error("changed_during_work")
                 }
-                check(!guards.isProtected(target, block.x, block.y, block.z)) { "protected_block" }
+                checkBlock(block.x, block.y, block.z, undo, "protected_block")
                 if (!tile) {
                     if (SignEdits.isSign(diff.blocks[index].before.material)) {
                         check(batch.selection.force) { "block_entity" }
@@ -819,7 +854,7 @@ internal class RegenEngine(
                 val block = chunk.getBlock(change.x, change.y, change.z)
                 check(block.biome.key == change.before.key) { "changed_during_work" }
                 for (x in block.x..block.x + 3) for (y in block.y..block.y + 3) for (z in block.z..block.z + 3) {
-                    check(!guards.isProtected(target, x, y, z)) { "protected_biome" }
+                    checkBlock(x, y, z, undo, "protected_biome")
                 }
                 if (write) block.biome = change.after
             }

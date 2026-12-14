@@ -7,6 +7,20 @@ import io.kotest.matchers.shouldBe
 class QueueRollbackTest : FunSpec({
     val edit = Change(0, 64, 0, "original", "generated")
 
+    test("only a known local veto can defer a partial write, never a provider failure or unresolved undo error") {
+        val entity = LocalProtection("protected_entity")
+        canDeferPartial(entity, "protected_entity", false) shouldBe true
+        canDeferPartial(TerrainConflict(), "lands_claim", false) shouldBe true
+        canDeferPartial(LocalProtection("player_nearby"), "block_entity", false) shouldBe true
+        canDeferPartial(entity, "protected_entity", true) shouldBe false
+        canDeferPartial(IllegalStateException("protected_entity"), "protected_entity", false) shouldBe false
+        canDeferPartial(IllegalStateException("write failed"), "protected_entity", false) shouldBe false
+        for (denied in listOf(null, "protected_block", "protected_biome", "world_unloaded",
+            "lands_unavailable", "block_protection_unavailable", "chunk_unavailable", "rollback_write_failed")) {
+            canDeferPartial(entity, denied, false) shouldBe false
+        }
+    }
+
     test("two subsequent edits survive the 398-position rollback without counting as restored") {
         val conflict = TerrainConflict()
         val rollback = QueueRollback(conflict)

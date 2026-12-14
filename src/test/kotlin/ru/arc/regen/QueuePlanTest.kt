@@ -88,6 +88,91 @@ class QueuePlanTest : FunSpec({
         } finally { root.toFile().deleteRecursively() }
     }
 
+    test("deferred positions survive a restart and wait for one bounded pass after the ordinary list") {
+        val root = createTempDirectory("arcregen-deferred-")
+        try {
+            val store = queueStore(root)
+            val original = store.write(plan())
+            String(encodePlan(original), 0, 4) shouldBe "ARQ1"
+            val deferred = original.advance(0, QueueResult.DEFERRED)
+            original.deferred.isEmpty shouldBe true
+            deferred.remaining shouldBe 4
+            deferred.next() shouldBe 1023
+            val mid = store.write(deferred.advance(1023, QueueResult.CHANGED)
+                .advance(2063, QueueResult.DEFERRED))
+            String(encodePlan(mid), 0, 4) shouldBe "ARQ2"
+            mid.deferred.cardinality() shouldBe 2
+            mid.remaining shouldBe 3
+            val loaded = checkNotNull(queueStore(root).loadOrNull()).resumed()
+            loaded shouldBe mid
+            loaded.id shouldBe original.id
+            loaded.next() shouldBe 2081
+            val retry = loaded.advance(2081, QueueResult.SKIPPED)
+            retry.remaining shouldBe 2
+            retry.next() shouldBe 0
+            retry.advance(0, QueueResult.HALT) shouldBe retry
+            val blocked = store.write(retry.advance(0, QueueResult.DEFERRED))
+            blocked.remaining shouldBe 2
+            blocked.next() shouldBe 2063
+            val resumed = checkNotNull(queueStore(root).loadOrNull()).resumed()
+            resumed.next() shouldBe 2063
+            val exhausted = store.write(resumed.advance(2063, QueueResult.UNCHANGED))
+            exhausted.next() shouldBe null
+            exhausted.remaining shouldBe 1
+            exhausted.deferred.cardinality() shouldBe 1
+            retry.deferred.cardinality() shouldBe 2
+            val again = checkNotNull(queueStore(root).loadOrNull()).resumed()
+            again.next() shouldBe 0
+            val guarded = again.advance(0, QueueResult.SKIPPED)
+            guarded.skipped shouldBe 1
+            guarded.remaining shouldBe 1
+            guarded.next() shouldBe null
+            val done = store.write(guarded.resumed().advance(0, QueueResult.CHANGED))
+            listOf(done.changed, done.unchanged, done.skipped, done.remaining) shouldBe listOf(2, 1, 1, 0)
+            done.deferred.isEmpty shouldBe true
+            done.next() shouldBe null
+            String(encodePlan(done), 0, 4) shouldBe "ARQ1"
+        } finally { root.toFile().deleteRecursively() }
+    }
+
+    test("only the unconfirmed head of an in-progress legacy snapshot needs migration protection") {
+        plan().recoveryHead() shouldBe null
+        val saved = decodePlan(encodePlan(plan().advance(0, QueueResult.CHANGED)))
+        saved.recoveryHead() shouldBe 1023
+        saved.advance(1023, QueueResult.HALT).recoveryHead() shouldBe 1023
+        val deferred = saved.advance(1023, QueueResult.DEFERRED)
+        deferred.recoveryHead() shouldBe null
+        deferred.next() shouldBe 2063
+        val done = deferred.advance(2063, QueueResult.CHANGED).advance(2081, QueueResult.SKIPPED)
+            .advance(1023, QueueResult.UNCHANGED)
+        done.recoveryHead() shouldBe null
+        done.remaining shouldBe 0
+    }
+
+    test("a last-position deferral gets a single automatic retry and cannot spin or advance on halt") {
+        val p = plan().advance(0, QueueResult.SKIPPED).advance(1023, QueueResult.CHANGED)
+            .advance(2063, QueueResult.UNCHANGED).advance(2081, QueueResult.DEFERRED)
+        p.next() shouldBe 2081
+        val stopped = decodePlan(encodePlan(p.advance(2081, QueueResult.DEFERRED)))
+        stopped.next() shouldBe null
+        stopped.remaining shouldBe 1
+        stopped.resumed().next() shouldBe 2081
+        stopped.resumed().advance(2081, QueueResult.HALT) shouldBe p
+    }
+
+    test("reject deferred bits outside the visited mask, forged retry cursors and damaged snapshots") {
+        fun bit(index: Int) = BitSet().apply { set(index) }
+        val p = plan().advance(0, QueueResult.DEFERRED).advance(1023, QueueResult.CHANGED)
+        for (invalid in listOf(
+            p.copy(deferred = bit(1)), p.copy(deferred = bit(2063)), p.copy(deferred = bit(9999)),
+            p.copy(retryFrom = 1), p.copy(retryFrom = -1), p.copy(skipped = 1),
+        )) shouldThrow<IllegalArgumentException> { decodePlan(encodePlan(invalid)) }
+        val bytes = encodePlan(p)
+        bytes[bytes.size - 5] = 2
+        shouldThrow<IllegalArgumentException> { decodePlan(bytes) }
+        shouldThrow<IllegalArgumentException> { decodePlan(bytes.copyOf(bytes.size - 2)) }
+    }
+
     test("truncation, a changed bit, duplicate regions and inconsistent counts all fail closed") {
         val p = plan()
         val b = encodePlan(p)

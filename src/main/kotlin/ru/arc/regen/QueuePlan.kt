@@ -16,20 +16,30 @@ internal data class QueuePlan(
     val outside: Int, val lands: Int, val worldGuard: Int, val total: Int,
     val cursor: Int = 0, val changed: Int = 0, val unchanged: Int = 0, val skipped: Int = 0,
     val guardKey: Long = 0,
+    // Same indices as the original masks, always behind cursor. Never mutate a published snapshot.
+    val deferred: BitSet = BitSet(), val retryFrom: Int = 0,
 ) {
     val remaining get() = total - changed - unchanged - skipped
     val id get() = created.toString(36)
 
     fun next(): Int? {
-        var index = cursor
+        var index = if (retryFrom == 0) cursor else regions.size * 1024
         while (index < regions.size * 1024) {
             val base = index / 1024
             val bit = regions[base].present.nextSetBit(index % 1024)
             if (bit >= 0) return base * 1024 + bit
             index = (base + 1) * 1024
         }
-        return null
+        return deferred.nextSetBit(retryFrom).takeIf { it >= 0 }
     }
+
+    // A paused retry continues at the saved position. Only an explicit resume after
+    // exhausting the retry pass may revisit entries still blocked in that pass.
+    fun resumed(): QueuePlan = if (remaining > 0 && next() == null) copy(retryFrom = 0) else this
+
+    // A previous process may have stopped mid-edit. Its first unconfirmed position must
+    // not be lost just because a different guard triggers before the original one on load.
+    fun recoveryHead(): Int? = if (cursor > 0 && deferred.isEmpty) next() else null
 
     fun chunk(index: Int): ChunkId {
         val region = regions[index / 1024]
@@ -38,16 +48,25 @@ internal data class QueuePlan(
 
     fun advance(index: Int, result: QueueResult): QueuePlan {
         check(index == next())
-        return when (result) {
-            QueueResult.CHANGED -> copy(cursor = index + 1, changed = changed + 1)
-            QueueResult.UNCHANGED -> copy(cursor = index + 1, unchanged = unchanged + 1)
-            QueueResult.SKIPPED -> copy(cursor = index + 1, skipped = skipped + 1)
-            QueueResult.HALT -> this
+        if (result == QueueResult.HALT) return this
+        val retry = index < cursor
+        if (retry && (result == QueueResult.DEFERRED || result == QueueResult.SKIPPED)) {
+            return copy(retryFrom = index + 1)
         }
+        val pending = if (retry || result == QueueResult.DEFERRED) {
+            (deferred.clone() as BitSet).apply { set(index, !retry) }
+        } else deferred
+        return copy(
+            cursor = if (retry) cursor else index + 1,
+            changed = changed + if (result == QueueResult.CHANGED) 1 else 0,
+            unchanged = unchanged + if (result == QueueResult.UNCHANGED) 1 else 0,
+            skipped = skipped + if (result == QueueResult.SKIPPED) 1 else 0,
+            deferred = pending, retryFrom = if (retry && !pending.isEmpty) index + 1 else 0,
+        )
     }
 }
 
-internal enum class QueueResult { CHANGED, UNCHANGED, SKIPPED, HALT }
+internal enum class QueueResult { CHANGED, UNCHANGED, SKIPPED, DEFERRED, HALT }
 
 internal fun whollyInside(x: Int, z: Int, cx: Double, cz: Double, size: Double): Boolean {
     val radius = size / 2
@@ -98,18 +117,22 @@ internal class QueueFilter(
 }
 
 internal fun queueStore(root: Path) = AtomicFileStore(
-    root, Path.of("queue.bin"), HEADER + MAX_QUEUE_REGIONS * RECORD.toLong(), ::encodePlan, ::decodePlan,
+    root, Path.of("queue.bin"), HEADER + 4L + MAX_QUEUE_REGIONS * (RECORD + 128L), ::encodePlan, ::decodePlan,
 )
 
 private const val MAGIC = 0x41525131 // ARQ1
+private const val WITH_DEFERRED = 0x41525132 // ARQ2
 private const val HEADER = 4 + 16 * 2 + 8 * 2 + 9 * 4 + 4
 private const val RECORD = 8 + 128
 private fun ByteArray.checksum() = CRC32C().also { it.update(this, 0, size - 4) }.value.toInt()
 
 internal fun encodePlan(plan: QueuePlan): ByteArray = with(plan) {
     require(regions.size in 1..MAX_QUEUE_REGIONS)
-    val b = ByteBuffer.allocate(HEADER + RECORD * regions.size)
-    b.putInt(MAGIC)
+    val pending = deferred.toByteArray()
+    require(pending.isNotEmpty() || retryFrom == 0)
+    val extra = if (pending.isEmpty()) 0 else 4 + pending.size
+    val b = ByteBuffer.allocate(HEADER + RECORD * regions.size + extra)
+    b.putInt(if (extra == 0) MAGIC else WITH_DEFERRED)
     for (world in listOf(target, reference)) b.putLong(world.mostSignificantBits).putLong(world.leastSignificantBits)
     b.putLong(created).putLong(guardKey).putInt(regions.size).putInt(outside).putInt(lands).putInt(worldGuard).putInt(total)
         .putInt(cursor).putInt(changed).putInt(unchanged).putInt(skipped)
@@ -119,21 +142,26 @@ internal fun encodePlan(plan: QueuePlan): ByteArray = with(plan) {
         val end = b.position() + 128
         b.put(r.present.toByteArray()).position(end)
     }
+    if (extra != 0) b.putInt(retryFrom).put(pending)
     b.putInt(b.array().checksum())
     b.array()
 }
 
 internal fun decodePlan(bytes: ByteArray): QueuePlan {
     val b = ByteBuffer.wrap(bytes)
-    require(bytes.size >= HEADER && b.int == MAGIC && b.getInt(bytes.size - 4) == bytes.checksum()) {
+    require(bytes.size >= HEADER && b.getInt(bytes.size - 4) == bytes.checksum()) {
         "Повреждена очередь восстановления"
     }
+    val magic = b.int
+    require(magic == MAGIC || magic == WITH_DEFERRED)
     val target = UUID(b.long, b.long)
     val reference = UUID(b.long, b.long)
     val created = b.long
     val guardKey = b.long
     val count = b.int
-    require(target != reference && created > 0 && count in 1..MAX_QUEUE_REGIONS && bytes.size == HEADER + RECORD * count)
+    require(target != reference && created > 0 && count in 1..MAX_QUEUE_REGIONS)
+    val extra = bytes.size - HEADER - RECORD * count
+    require(if (magic == MAGIC) extra == 0 else extra in 5..(4 + 128 * count))
     fun counter() = b.int.also { require(it in 0..count * 1024) }
     val outside = counter()
     val lands = counter()
@@ -155,6 +183,18 @@ internal fun decodePlan(bytes: ByteArray): QueuePlan {
         SavedRegion(x, z, mask)
     }
     require(regions.sumOf { it.present.cardinality() } == total && total + outside + lands + wg <= count * 1024)
-    require(changed + same + skipped == before)
-    return QueuePlan(target, reference, created, regions, outside, lands, wg, total, cursor, changed, same, skipped, guardKey)
+    val retryFrom = if (extra == 0) 0 else b.int
+    val deferred = if (extra == 0) BitSet() else BitSet.valueOf(ByteArray(extra - 4).also { b.get(it) })
+    require(extra == 0 || !deferred.isEmpty)
+    require(deferred.length() <= cursor && retryFrom in 0..cursor)
+    fun present(index: Int) = regions[index / 1024].present[index % 1024]
+    require(retryFrom == 0 || (before == total && present(retryFrom - 1)))
+    var bit = deferred.nextSetBit(0)
+    while (bit >= 0) {
+        require(present(bit))
+        bit = deferred.nextSetBit(bit + 1)
+    }
+    require(changed + same + skipped + deferred.cardinality() == before)
+    return QueuePlan(target, reference, created, regions, outside, lands, wg, total, cursor, changed, same, skipped,
+        guardKey, deferred, retryFrom)
 }

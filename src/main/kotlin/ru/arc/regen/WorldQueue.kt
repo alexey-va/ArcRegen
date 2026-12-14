@@ -22,6 +22,7 @@ internal class WorldQueue(
     private val store by lazy { queueStore(root) }
     private val token = tasks.token()
     private var plan: QueuePlan? = null
+    private var recoveryHead: Int? = null
     private var filter: QueueFilter? = null
     private var filling = false
     private var running = false
@@ -34,6 +35,7 @@ internal class WorldQueue(
 
     fun attach(saved: QueuePlan?) {
         plan = saved ?: return
+        recoveryHead = saved.recoveryHead()
         plugin.logger.info(status())
     }
 
@@ -48,12 +50,16 @@ internal class WorldQueue(
             fault != null -> "ошибка · пауза ($fault)"
             p.remaining == 0 -> "завершена"
             running -> "в работе"
+            engine.queueBusy -> "остановка"
             else -> "пауза"
         }
+        val first = p.deferred.nextSetBit(0).takeIf { it >= 0 }?.let(p::chunk)
+        val pending = if (first == null) "" else " (первый ${first.x} ${first.z})"
         return "Очередь $phase · id=${p.id}, всего=${p.total}, осталось=${p.remaining}, " +
             "восстановлено=${p.changed}, совпало=${p.unchanged}, пропущено=${p.skipped}, " +
+            "отложено=${p.deferred.cardinality()}$pending, " +
             "Lands=${p.lands}, WorldGuard=${p.worldGuard}, граница=${p.outside}, " +
-            "таймер=обход для очереди, сохранено=${!dirty && !writing}"
+            "таймер=обход для очереди, сохранено=${!dirty && !writing && !engine.queueBusy}"
     }
 
     private fun worlds(): Pair<World, World> {
@@ -92,7 +98,7 @@ internal class WorldQueue(
             }
             action == "resume" && args.size in 3..4 -> {
                 val p = checkNotNull(plan) { "Очередь пуста" }
-                check(!running && !filling && !writing && p.remaining > 0) { "Проверьте /arcregen queue status" }
+                check(!running && !filling && !writing && !engine.busy && p.remaining > 0) { "Проверьте /arcregen queue status" }
                 val (target, reference) = worlds()
                 require(target.matchesWorld(args[2]) && target.uid == p.target && reference.uid == p.reference) {
                     "Изменилась привязка очереди"
@@ -105,6 +111,7 @@ internal class WorldQueue(
                 }
                 require(args[3] == p.id) { "Не совпадает номер очереди" }
                 check(!dirty) { "Не сохранён прогресс. Повторите /arcregen queue pause" }
+                plan = p.resumed()
                 fault = null
                 running = true
                 reply(status())
@@ -143,7 +150,10 @@ internal class WorldQueue(
                 if (closed) return@runSync
                 filling = false
                 filter = null
-                if (error == null) plan = saved else failed(error)
+                if (error == null) {
+                    plan = saved
+                    recoveryHead = null
+                } else failed(error)
                 reply(status())
             }
         }
@@ -163,13 +173,17 @@ internal class WorldQueue(
             check(p.guardKey == guardKey()) { "Изменились защиты очереди" }
             check(activity.covers(p.target, p.created)) { "История действий после сканирования неполная" }
             val index = checkNotNull(p.next())
-            engine.queued(p, index) { result ->
+            engine.queued(p, index) { outcome ->
                 if (closed) return@queued
+                val result = if (index == recoveryHead && outcome == QueueResult.SKIPPED) QueueResult.DEFERRED else outcome
                 val next = p.advance(index, result)
+                if (result != QueueResult.HALT) recoveryHead = null
                 plan = next
-                if (result == QueueResult.HALT || next.remaining == 0) running = false
+                if (result == QueueResult.HALT || next.next() == null) running = false
                 if (next !== p) dirty = true
-                if (!running || (next.total - next.remaining) % 32 == 0) checkpoint()
+                // Commit the new cursor and the deferred entry atomically before issuing more work.
+                if (!running || result == QueueResult.DEFERRED || index < p.cursor ||
+                    (next.total - next.remaining) % 32 == 0) checkpoint()
             }
         } catch (error: Exception) {
             failed(error)
