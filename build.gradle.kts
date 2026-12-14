@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "ru.ruscrafting"
-version = "0.6.1"
+version = "0.6.2"
 description = "Regenerate inactive wilderness chunks using the original terrain generator"
 
 repositories {
@@ -20,10 +20,10 @@ kotlin { jvmToolchain(25) }
 
 dependencies {
     implementation(kotlin("stdlib"))
-    implementation("ru.ruscrafting.arc:arc-core:2.7.91")
-    implementation("ru.ruscrafting.arc:arc-core-logging:2.7.91")
-    implementation("ru.ruscrafting.arc:arc-core-paper:2.7.91")
-    compileOnly("ru.ruscrafting.arc:arc-core-paper-api:2.7.91")
+    implementation("ru.ruscrafting.arc:arc-core:2.7.93")
+    implementation("ru.ruscrafting.arc:arc-core-logging:2.7.93")
+    implementation("ru.ruscrafting.arc:arc-core-paper:2.7.93")
+    compileOnly("ru.ruscrafting.arc:arc-core-paper-api:2.7.93")
     compileOnly("io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT")
     compileOnly("com.github.angeschossen:LandsAPI:7.25.4")
     compileOnly("com.sk89q.worldguard:worldguard-bukkit:7.0.16")
@@ -32,8 +32,8 @@ dependencies {
     testImplementation("io.kotest:kotest-assertions-core:6.0.7")
     testImplementation("com.github.angeschossen:LandsAPI:7.25.4")
     testImplementation("io.mockk:mockk:1.14.7")
-    testImplementation("ru.ruscrafting.arc:arc-core-paper-testing:2.7.91")
-    testImplementation("ru.ruscrafting.arc:arc-core-paper-api:2.7.91")
+    testImplementation("ru.ruscrafting.arc:arc-core-paper-testing:2.7.93")
+    testImplementation("ru.ruscrafting.arc:arc-core-paper-api:2.7.93")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 

@@ -1,11 +1,13 @@
 package ru.arc.regen
 
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.io.path.createTempDirectory
 
@@ -135,6 +137,40 @@ class ActivityLedgerTest : FunSpec({
             ledger.touch(second, 20)
             ledger.candidates(32).first() shouldBe first
             ledger.candidates(32).first() shouldBe second
+        }
+    }
+
+    test("ordinary flush writes detached records in last-touch order using the existing binary format") {
+        withLedger(root, limit = 3) { ledger ->
+            ledger.watch(world, 1)
+            ledger.touch(first, 10)
+            ledger.touch(second, 20)
+            ledger.touch(first, 30)
+            val flush = ledger.save()
+            ledger.touch(first, 40)
+            ledger.forget(second)
+            ledger.watch(emptySet(), 50)
+            flush.get(5, SECONDS)
+            val expected = ByteBuffer.allocate(13 + 24 + 2 * 32)
+                .putInt(0x41524732).put(0).putInt(2).putInt(1)
+                .putLong(1).putLong(2).putLong(1)
+                .putLong(1).putLong(2).putInt(second.x).putInt(second.z).putLong(20)
+                .putLong(1).putLong(2).putInt(first.x).putInt(first.z).putLong(30)
+            Files.readAllBytes(root.resolve("activity.bin")).contentEquals(expected.array()) shouldBe true
+        }
+    }
+
+    test("duplicate retained keys still reject a damaged journal without rewriting it") {
+        val damaged = ByteBuffer.allocate(13 + 2 * 32).putInt(0x41524732).put(1).putInt(2).putInt(0)
+        repeat(2) { damaged.putLong(1).putLong(2).putInt(first.x).putInt(first.z).putLong(it.toLong()) }
+        val file = Files.write(root.resolve("activity.bin"), damaged.array())
+        val ledger = ActivityLedger(root, 2)
+        try {
+            val failure = shouldThrow<ExecutionException> { ledger.load().get(5, SECONDS) }
+            failure.cause?.message shouldBe "Invalid activity record"
+            Files.readAllBytes(file).contentEquals(damaged.array()) shouldBe true
+        } finally {
+            ledger.closeAsync().get(5, SECONDS)
         }
     }
 

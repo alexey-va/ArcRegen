@@ -27,17 +27,20 @@ class ActivityLedger(root: Path, private val limit: Int = 100_000) {
         require(limit in 1..MAX_RECORDS) { "Activity capacity must be between 1 and $MAX_RECORDS" }
     }
 
+    // A flush copies only ordered references. Each touch replaces the whole immutable record.
+    internal data class Record(val key: ChunkId, val last: Long)
+
     @ConsistentCopyVisibility
     data class Snapshot internal constructor(
         internal val clean: Boolean,
-        internal val activity: Map<ChunkId, Long>,
+        internal val activity: List<Record>,
         internal val coverage: Map<UUID, Long>,
     )
 
     // Before this instant the absence of an entry is not evidence of inactivity.
     private val coverage = mutableMapOf<UUID, Long>()
 
-    private val entries = LinkedHashMap<ChunkId, Long>()
+    private val entries = LinkedHashMap<ChunkId, Record>()
     private val scanOrder = LinkedHashSet<ChunkId>()
     private val retryAt = mutableMapOf<ChunkId, Long>()
     private val io = BoundedAsyncExecutor("arcregen-activity", capacity = 4)
@@ -64,11 +67,11 @@ class ActivityLedger(root: Path, private val limit: Int = 100_000) {
         check(!started && closing == null) { "Activity ledger cannot load" }
         loading?.let { return it.copy() }
         val loaded = io.submit {
-            val previous = store.loadOrNull() ?: Snapshot(true, emptyMap(), emptyMap())
+            val previous = store.loadOrNull() ?: Snapshot(true, emptyList(), emptyMap())
             val opened = if (previous.clean) previous.copy(clean = false) else {
                 // Both retained and missing keys may have changed after the last flush.
                 val recoveredAt = System.currentTimeMillis()
-                Snapshot(false, previous.activity.mapValues { maxOf(it.value, recoveredAt) },
+                Snapshot(false, previous.activity.map { it.copy(last = maxOf(it.last, recoveredAt)) },
                     previous.coverage.mapValues { maxOf(it.value, recoveredAt) })
             }
             store.write(opened)
@@ -81,8 +84,10 @@ class ActivityLedger(root: Path, private val limit: Int = 100_000) {
         check(!started && closing == null) { "Activity ledger cannot start" }
         check(loading?.let { it.isDone && !it.isCompletedExceptionally } == true) { "Load activity first" }
         require(saved.activity.size <= limit) { "Activity exceeds capacity" }
-        entries.putAll(saved.activity)
-        scanOrder.addAll(saved.activity.keys)
+        for (record in saved.activity) {
+            entries[record.key] = record
+            scanOrder.add(record.key)
+        }
         coverage.putAll(saved.coverage)
         loading = null
         started = true
@@ -121,10 +126,10 @@ class ActivityLedger(root: Path, private val limit: Int = 100_000) {
         require(now >= 0) { "Activity timestamp must not be negative" }
         retryAt.remove(key)
         val previous = entries.remove(key)
-        entries[key] = maxOf(previous ?: now, now)
+        entries[key] = Record(key, maxOf(previous?.last ?: now, now))
         if (previous == null) scanOrder.add(key)
         if (entries.size > limit) {
-            val (old, time) = entries.firstEntry()
+            val (old, time) = entries.firstEntry().value
             // Eviction must never make a recently touched chunk eligible for a manual job.
             coverage.computeIfPresent(old.world) { _, since -> maxOf(since, time) }
             forget(old)
@@ -132,7 +137,7 @@ class ActivityLedger(root: Path, private val limit: Int = 100_000) {
         dirty = true
     }
 
-    fun last(key: ChunkId): Long? = entries[key]
+    fun last(key: ChunkId): Long? = entries[key]?.last
 
     // The one-time queue may waive old history only. An eviction or an unclean
     // restart can lose post-scan actions, so a newer coverage floor also vetoes it.
@@ -170,10 +175,12 @@ class ActivityLedger(root: Path, private val limit: Int = 100_000) {
         }
     }
 
+    private fun snapshot(clean: Boolean) = Snapshot(clean, entries.values.toTypedArray().asList(), coverage.toMap())
+
     fun save(): CompletableFuture<Unit> {
         checkRunning()
         if (dirty || saving.isCompletedExceptionally) {
-            saving = writer.submit(Snapshot(clean = false, LinkedHashMap(entries), coverage.toMap()))
+            saving = writer.submit(snapshot(clean = false))
             dirty = false
         }
         return saving.copy()
@@ -181,7 +188,7 @@ class ActivityLedger(root: Path, private val limit: Int = 100_000) {
 
     fun closeAsync(clean: Boolean = true): CompletableFuture<Unit> {
         closing?.let { return it.copy() }
-        val finalWrite = if (started) writer.submit(Snapshot(clean, LinkedHashMap(entries), coverage.toMap()))
+        val finalWrite = if (started) writer.submit(snapshot(clean))
         else CompletableFuture.completedFuture(Unit)
         val writes = CompletableFuture.allOf(finalWrite, writer.closeAsync())
         val drained = writes.handle { _, failure -> failure }.thenCompose { failure ->
@@ -236,11 +243,13 @@ class ActivityLedger(root: Path, private val limit: Int = 100_000) {
             require(time >= 0) { "Invalid activity record" }
             since.computeIfPresent(world) { _, start -> maxOf(start, time) }
         }
-        val activity = LinkedHashMap<ChunkId, Long>(retained)
+        val seen = HashSet.newHashSet<ChunkId>(retained)
+        val activity = ArrayList<Record>(retained)
         repeat(retained) {
             val key = ChunkId(UUID(input.long, input.long), input.int, input.int)
             val last = input.long
-            require(last >= 0 && activity.put(key, last) == null) { "Invalid activity record" }
+            require(last >= 0 && seen.add(key)) { "Invalid activity record" }
+            activity.add(Record(key, last))
         }
         return Snapshot(marker == CLOSED, activity, since)
     }
