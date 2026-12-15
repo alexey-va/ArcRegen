@@ -7,7 +7,7 @@ import java.util.BitSet
 import java.util.UUID
 import java.util.zip.CRC32C
 
-/** One immutable mask per region. A restart can restore the cursor, never permission to run. */
+/** The cursor, retry mask and permission to continue share one atomic snapshot. */
 internal data class QueuePlan(
     val target: UUID,
     val reference: UUID,
@@ -18,6 +18,7 @@ internal data class QueuePlan(
     val guardKey: Long = 0,
     // Same indices as the original masks, always behind cursor. Never mutate a published snapshot.
     val deferred: BitSet = BitSet(), val retryFrom: Int = 0,
+    val running: Boolean = false,
 ) {
     val remaining get() = total - changed - unchanged - skipped
     val id get() = created.toString(36)
@@ -39,10 +40,6 @@ internal data class QueuePlan(
     // A paused retry continues at the saved position. Only an explicit resume after
     // exhausting the retry pass may revisit entries still blocked in that pass.
     fun resumed(): QueuePlan = if (remaining > 0 && next() == null) copy(retryFrom = 0) else this
-
-    // A previous process may have stopped mid-edit. Its first unconfirmed position must
-    // not be lost just because a different guard triggers before the original one on load.
-    fun recoveryHead(): Int? = if (cursor > 0 && deferred.isEmpty) next() else null
 
     fun chunk(index: Int): ChunkId {
         val region = regions[index / 1024]
@@ -125,6 +122,8 @@ internal fun queueStore(root: Path) = AtomicFileStore(
 
 private const val MAGIC = 0x41525131 // ARQ1
 private const val WITH_DEFERRED = 0x41525132 // ARQ2
+// ARQ3 uses the same body, with or without a retry section. Older formats never grant a start.
+private const val RUNNING = 0x41525133
 private const val HEADER = 4 + 16 * 2 + 8 * 2 + 9 * 4 + 4
 private const val RECORD = 8 + 128
 private fun ByteArray.checksum() = CRC32C().also { it.update(this, 0, size - 4) }.value.toInt()
@@ -135,7 +134,12 @@ internal fun encodePlan(plan: QueuePlan): ByteArray = with(plan) {
     require(pending.isNotEmpty() || retryFrom == 0)
     val extra = if (pending.isEmpty()) 0 else 4 + pending.size
     val b = ByteBuffer.allocate(HEADER + RECORD * regions.size + extra)
-    b.putInt(if (extra == 0) MAGIC else WITH_DEFERRED)
+    require(!running || remaining > 0 && next() != null)
+    b.putInt(when {
+        running -> RUNNING
+        extra == 0 -> MAGIC
+        else -> WITH_DEFERRED
+    })
     for (world in listOf(target, reference)) b.putLong(world.mostSignificantBits).putLong(world.leastSignificantBits)
     b.putLong(created).putLong(guardKey).putInt(regions.size).putInt(outside).putInt(lands).putInt(worldGuard).putInt(total)
         .putInt(cursor).putInt(changed).putInt(unchanged).putInt(skipped)
@@ -156,7 +160,7 @@ internal fun decodePlan(bytes: ByteArray): QueuePlan {
         "Повреждена очередь восстановления"
     }
     val magic = b.int
-    require(magic == MAGIC || magic == WITH_DEFERRED)
+    require(magic == MAGIC || magic == WITH_DEFERRED || magic == RUNNING)
     val target = UUID(b.long, b.long)
     val reference = UUID(b.long, b.long)
     val created = b.long
@@ -164,7 +168,7 @@ internal fun decodePlan(bytes: ByteArray): QueuePlan {
     val count = b.int
     require(target != reference && created > 0 && count in 1..MAX_QUEUE_REGIONS)
     val extra = bytes.size - HEADER - RECORD * count
-    require(if (magic == MAGIC) extra == 0 else extra in 5..(4 + 128 * count))
+    require(if (extra == 0) magic != WITH_DEFERRED else magic != MAGIC && extra in 5..(4 + 128 * count))
     fun counter() = b.int.also { require(it in 0..count * 1024) }
     val outside = counter()
     val lands = counter()
@@ -198,6 +202,8 @@ internal fun decodePlan(bytes: ByteArray): QueuePlan {
         bit = deferred.nextSetBit(bit + 1)
     }
     require(changed + same + skipped + deferred.cardinality() == before)
-    return QueuePlan(target, reference, created, regions, outside, lands, wg, total, cursor, changed, same, skipped,
-        guardKey, deferred, retryFrom)
+    val plan = QueuePlan(target, reference, created, regions, outside, lands, wg, total, cursor, changed, same, skipped,
+        guardKey, deferred, retryFrom, running = magic == RUNNING)
+    require(!plan.running || plan.remaining > 0 && plan.next() != null)
+    return plan
 }

@@ -55,7 +55,6 @@ internal class RegenActivity(
                     references.reopen(saved.third, settings, terrain)
                     wilderness.start(saved.first)
                     unclaimed.start(saved.second)
-                    worldQueue.attach(queue)
                     if (settings.rules.any { it.unclaim > 0 } && plugin.server.pluginManager.isPluginEnabled("Lands")) {
                         landsListening = protectionRead(false) {
                             val release = LandsUnclaimListener(tasks) { worldId, x, z ->
@@ -91,6 +90,7 @@ internal class RegenActivity(
                             if (monitored.any { it.uid == id.world }) wilderness.touch(id, now)
                         }
                         early.clear()
+                        worldQueue.attach(queue)
                         ready = true
                         onReady()
                     }
@@ -188,7 +188,8 @@ internal class RegenActivity(
         // Hot unloads can leave live players outside our observation window.
         val clean = ready && plugin.server.isStopping
         ready = false
-        return CompletableFuture.allOf(worldQueue.closeAsync(), engine.closeAsync(), wilderness.closeAsync(clean),
+        val queue = worldQueue.closeAsync()
+        return CompletableFuture.allOf(queue, engine.closeAsync(), wilderness.closeAsync(clean, queue),
             unclaimed.closeAsync(clean), references.closeAsync())
     }
 }

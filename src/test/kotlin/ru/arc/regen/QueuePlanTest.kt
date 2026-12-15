@@ -10,11 +10,13 @@ import org.bukkit.configuration.file.YamlConfiguration
 import org.bukkit.plugin.java.JavaPlugin
 import ru.arc.core.LifecycleTaskScope
 import ru.arc.paper.testing.MockBukkitTestRuntime
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.util.BitSet
 import java.util.UUID
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.logging.Logger
+import java.util.zip.CRC32C
 import kotlin.io.path.createTempDirectory
 
 class QueuePlanTest : FunSpec({
@@ -198,17 +200,16 @@ class QueuePlanTest : FunSpec({
         } finally { root.toFile().deleteRecursively() }
     }
 
-    test("only the unconfirmed head of an in-progress legacy snapshot needs migration protection") {
-        plan().recoveryHead() shouldBe null
+    test("a legacy snapshot keeps the next unconfirmed position across halts and deferrals") {
+        plan().next() shouldBe 0
         val saved = decodePlan(encodePlan(plan().advance(0, QueueResult.CHANGED)))
-        saved.recoveryHead() shouldBe 1023
-        saved.advance(1023, QueueResult.HALT).recoveryHead() shouldBe 1023
-        val deferred = saved.advance(1023, QueueResult.DEFERRED)
-        deferred.recoveryHead() shouldBe null
+        saved.next() shouldBe 1023
+        saved.advance(1023, QueueResult.HALT).next() shouldBe 1023
+        val deferred = decodePlan(encodePlan(saved.advance(1023, QueueResult.DEFERRED)))
         deferred.next() shouldBe 2063
         val done = deferred.advance(2063, QueueResult.CHANGED).advance(2081, QueueResult.SKIPPED)
             .advance(1023, QueueResult.UNCHANGED)
-        done.recoveryHead() shouldBe null
+        done.next() shouldBe null
         done.remaining shouldBe 0
     }
 
@@ -221,6 +222,27 @@ class QueuePlanTest : FunSpec({
         stopped.remaining shouldBe 1
         stopped.resumed().next() shouldBe 2081
         stopped.resumed().advance(2081, QueueResult.HALT) shouldBe p
+    }
+
+    test("a valid checksum cannot turn a completed or exhausted pass into a running one") {
+        val last = plan().advance(0, QueueResult.SKIPPED).advance(1023, QueueResult.CHANGED)
+            .advance(2063, QueueResult.UNCHANGED)
+        val pending = last.advance(2081, QueueResult.DEFERRED)
+        for (runnable in listOf(last, pending)) {
+            val running = runnable.copy(running = true)
+            val bytes = encodePlan(running)
+            String(bytes, 0, 4) shouldBe "ARQ3"
+            decodePlan(bytes) shouldBe running
+            bytes[3] = '1'.code.toByte()
+            shouldThrow<IllegalArgumentException> { decodePlan(bytes) }
+        }
+        for (stopped in listOf(last.advance(2081, QueueResult.CHANGED), pending.advance(2081, QueueResult.DEFERRED))) {
+            val bytes = encodePlan(stopped)
+            bytes[3] = '3'.code.toByte()
+            val checksum = CRC32C().apply { update(bytes, 0, bytes.size - 4) }
+            ByteBuffer.wrap(bytes).putInt(bytes.size - 4, checksum.value.toInt())
+            shouldThrow<IllegalArgumentException> { decodePlan(bytes) }
+        }
     }
 
     test("reject deferred bits outside the visited mask, forged retry cursors and damaged snapshots") {

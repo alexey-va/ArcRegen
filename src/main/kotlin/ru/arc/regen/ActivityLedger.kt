@@ -186,11 +186,17 @@ class ActivityLedger(root: Path, private val limit: Int = 100_000) {
         return saving.copy()
     }
 
-    fun closeAsync(clean: Boolean = true): CompletableFuture<Unit> {
+    fun closeAsync(
+        clean: Boolean = true, queueDrain: CompletableFuture<*> = CompletableFuture.completedFuture(Unit),
+    ): CompletableFuture<Unit> {
         closing?.let { return it.copy() }
-        val finalWrite = if (started) writer.submit(snapshot(clean))
-        else CompletableFuture.completedFuture(Unit)
-        val writes = CompletableFuture.allOf(finalWrite, writer.closeAsync())
+        // Capture on Main. Never attest clean coverage while an old running cursor could outlive a failed pause.
+        val captured = if (started) snapshot(clean) else null
+        val writes = queueDrain.handle { _, failure ->
+            val finalWrite = if (captured == null) CompletableFuture.completedFuture(Unit)
+            else writer.submit(if (failure == null) captured else captured.copy(clean = false))
+            CompletableFuture.allOf(finalWrite, writer.closeAsync())
+        }.thenCompose { it }
         val drained = writes.handle { _, failure -> failure }.thenCompose { failure ->
             io.closeAsync().thenApply {
                 if (failure != null) throw failure

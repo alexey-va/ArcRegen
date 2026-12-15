@@ -1,0 +1,385 @@
+package ru.arc.regen
+
+import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.core.spec.style.FunSpec
+import io.kotest.matchers.shouldBe
+import io.mockk.every
+import io.mockk.mockk
+import org.bukkit.configuration.file.YamlConfiguration
+import org.bukkit.plugin.java.JavaPlugin
+import ru.arc.core.LifecycleTaskScope
+import ru.arc.core.ScheduledTask
+import ru.arc.core.TaskScheduler
+import ru.arc.paper.testing.MockBukkitTestRuntime
+import java.nio.file.Files
+import java.util.BitSet
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit.SECONDS
+import java.util.logging.Level
+import java.util.logging.Logger
+import kotlin.io.path.createTempDirectory
+
+class WorldQueueTest : FunSpec({
+    test("only a confirmed legacy pass restarts, saving its cursor across two clean stops and a manual pause") {
+        withQueue {
+            store.write(legacy)
+            session {
+                tick()
+                command(listOf("queue", "resume", "vanilla")) {}
+                shouldThrow<IllegalArgumentException> { command(listOf("queue", "resume", "vanilla", "wrong")) {} }
+                tick()
+                val replies = mutableListOf<String>()
+                command(listOf("queue", "resume", "vanilla", legacy.id)) { replies.add(it) }
+                tick()
+                issued shouldBe emptyList()
+                replies.single().contains("сохранено=false") shouldBe true
+                flush()
+                replies.last().contains("в работе") shouldBe true
+                replies.last().contains("сохранено=true") shouldBe true
+                saved().running shouldBe true
+                tick()
+                complete(QueueResult.CHANGED)
+            }
+            saved() shouldBe legacy.advance(0, QueueResult.CHANGED).copy(running = true)
+            session {
+                tick()
+                complete(QueueResult.UNCHANGED)
+            }
+            session {
+                status().contains("в работе") shouldBe true
+                pause()
+                flush()
+                status().contains("сохранено=true") shouldBe true
+                saved().running shouldBe false
+            }
+            session { tick() }
+            issued shouldBe listOf(0, 1)
+            saved().next() shouldBe 2
+        }
+    }
+
+    test("a legacy deferred queue stays paused and a bounded retry does not repeat after restart") {
+        withQueue {
+            val deferred = legacy.advance(0, QueueResult.DEFERRED).advance(1, QueueResult.DEFERRED)
+            store.write(deferred)
+            session {
+                tick()
+                issued shouldBe emptyList()
+                resume()
+                flush()
+                tick()
+                complete(QueueResult.CHANGED)
+                tick()
+                complete(QueueResult.DEFERRED)
+                flush()
+            }
+            saved().retryFrom shouldBe 1
+            saved().running shouldBe true
+            session {
+                tick()
+                complete(QueueResult.CHANGED)
+            }
+            saved().remaining shouldBe 1
+            saved().running shouldBe false
+            saved().next() shouldBe null
+            session {
+                tick()
+                issued shouldBe listOf(2, 0, 1)
+                resume()
+                flush()
+                tick()
+                complete(QueueResult.CHANGED)
+            }
+            session {
+                tick()
+                holdsAutomatic shouldBe false
+            }
+            issued shouldBe listOf(2, 0, 1, 0)
+            saved().remaining shouldBe 0
+            saved().running shouldBe false
+        }
+    }
+
+    test("pause wins over an unacknowledged resume with or without a shutdown before either callback") {
+        withQueue {
+            store.write(legacy)
+            for (acknowledge in listOf(true, false)) {
+                session {
+                    resume()
+                    pause()
+                    tick()
+                    if (acknowledge) {
+                        flush()
+                        tick()
+                        flush()
+                        saved() shouldBe legacy
+                    }
+                }
+                saved() shouldBe legacy
+                session { tick() }
+            }
+            issued shouldBe emptyList()
+        }
+    }
+
+    test("a late job completion cannot restore permission after a pause or supersede the newer cursor") {
+        withQueue {
+            store.write(legacy.copy(running = true))
+            session {
+                tick()
+                pause()
+                complete(QueueResult.CHANGED)
+                flush()
+                flush()
+                tick()
+                saved() shouldBe legacy.advance(0, QueueResult.CHANGED)
+            }
+            session { tick() }
+            issued shouldBe listOf(0)
+        }
+    }
+
+    test("an interrupted first position stays recoverable and a halt is a persistent pause") {
+        withQueue {
+            store.write(legacy.copy(running = true))
+            session { tick() }
+            session {
+                tick()
+                complete(QueueResult.SKIPPED)
+                flush()
+                saved().deferred[0] shouldBe true
+                tick()
+                complete(QueueResult.HALT)
+            }
+            session { tick() }
+            saved().running shouldBe false
+            saved().next() shouldBe 1
+            issued shouldBe listOf(0, 0, 1)
+        }
+    }
+
+    test("stop during pause preserves the unconfirmed position even before the first result or with prior deferrals") {
+        withQueue {
+            for (p in listOf(legacy, legacy.advance(0, QueueResult.DEFERRED).advance(1, QueueResult.UNCHANGED))) {
+                val index = checkNotNull(p.next())
+                store.write(p.copy(running = true))
+                session {
+                    tick()
+                    pause()
+                    // Shutdown before the interrupted job can report a result.
+                }
+                saved() shouldBe p
+                session {
+                    tick()
+                    issued.last() shouldBe index
+                    resume()
+                    flush()
+                    tick()
+                    complete(QueueResult.SKIPPED)
+                }
+                saved() shouldBe p.advance(index, QueueResult.DEFERRED).copy(running = true)
+            }
+            issued shouldBe listOf(0, 0, 2, 2)
+        }
+    }
+
+    test("a halt mid-pass protects only the interrupted position on resume without a restart") {
+        withQueue {
+            store.write(legacy.copy(running = true))
+            session {
+                tick()
+                complete(QueueResult.CHANGED)
+                tick()
+                complete(QueueResult.HALT)
+                flush()
+                resume()
+                flush()
+                tick()
+                complete(QueueResult.SKIPPED)
+                status().contains("отложено=1") shouldBe true
+                flush()
+                tick()
+                complete(QueueResult.SKIPPED)
+            }
+            saved().deferred shouldBe BitSet().apply { set(1) }
+            saved().skipped shouldBe 1
+            issued shouldBe listOf(0, 1, 1, 2)
+        }
+    }
+
+    test("a changed version, world, reference or protection cannot resume a running file") {
+        withQueue {
+            for (incompatible in listOf(
+                legacy.copy(guardKey = queueGuardKey(settings, false, false, "26.3")),
+                legacy.copy(target = UUID.randomUUID()), legacy.copy(reference = UUID.randomUUID()),
+                legacy.copy(guardKey = queueGuardKey(settings, true, false, "1.21.11")),
+            )) {
+                store.write(incompatible.copy(running = true))
+                session {
+                    status().contains("queue rebuild") shouldBe true
+                    tick()
+                }
+                saved() shouldBe incompatible
+            }
+            store.write(legacy.copy(running = true))
+            every { engine.validateQueue(any(), any()) } throws IllegalStateException("block_protection_unavailable")
+            session {
+                status().contains("block_protection_unavailable") shouldBe true
+                tick()
+            }
+            saved() shouldBe legacy
+            issued shouldBe emptyList()
+        }
+    }
+
+    test("an unclean shutdown invalidates the history even for a durable running snapshot") {
+        withQueue {
+            store.write(legacy.copy(running = true))
+            session(clean = false) {}
+            session {
+                status().contains("История действий") shouldBe true
+                tick()
+            }
+            saved() shouldBe legacy
+            issued shouldBe emptyList()
+        }
+    }
+
+    test("restored work waits for manual commands and server load and stops on a protection change") {
+        withQueue {
+            store.write(legacy.copy(running = true))
+            session {
+                every { engine.manualPending } returns true
+                tick()
+                every { engine.manualPending } returns false
+                every { plugin.server.tps } returns doubleArrayOf(18.9)
+                tick()
+                every { plugin.server.tps } returns doubleArrayOf(20.0)
+                every { plugin.server.averageTickTime } returns 41.0
+                tick()
+                every { plugin.server.averageTickTime } returns 12.0
+                every { plugin.server.pluginManager.isPluginEnabled("Lands") } returns true
+                tick()
+                flush()
+                status().contains("Изменились защиты") shouldBe true
+            }
+            saved() shouldBe legacy
+            issued shouldBe emptyList()
+        }
+    }
+
+    test("failed resume never issues work, even if the shutdown write can succeed") {
+        withQueue {
+            store.write(legacy)
+            session {
+                blockStore()
+                resume()
+                flush()
+                flush()
+                tick()
+                status().contains("сохранено=false") shouldBe true
+                status().contains("ошибка") shouldBe true
+                unblockStore()
+            }
+            saved() shouldBe legacy
+            session { tick() }
+            issued shouldBe emptyList()
+        }
+    }
+
+    test("if even the shutdown pause fails the old running file cannot revive on the next boot") {
+        withQueue {
+            store.write(legacy.copy(running = true))
+            shouldThrow<ExecutionException> {
+                session {
+                    blockStore()
+                    pause()
+                    flush()
+                    tick()
+                    status().contains("сохранено=false") shouldBe true
+                }
+            }
+            unblockStore()
+            saved().running shouldBe true
+            session {
+                status().contains("История действий") shouldBe true
+                tick()
+            }
+            saved() shouldBe legacy
+            issued shouldBe emptyList()
+        }
+    }
+})
+
+private fun withQueue(test: QueueFixture.() -> Unit) {
+    MockBukkitTestRuntime.open().use { paper ->
+        val fixture = QueueFixture(paper.addSimpleWorld("vanilla").uid, paper.addSimpleWorld("reference").uid)
+        try { fixture.test() } finally { fixture.root.toFile().deleteRecursively() }
+    }
+}
+
+private class QueueFixture(target: UUID, reference: UUID) {
+    val root = createTempDirectory("arcregen-restart-")
+    val store = queueStore(root)
+    val settings = RegenSettings.read(YamlConfiguration().apply {
+        set("managed-vanilla", true)
+        set("worlds", listOf(mapOf("target" to "vanilla", "reference" to "reference", "inactivity-hours" to 720)))
+    })
+    val legacy = QueuePlan(target, reference, 555L, listOf(SavedRegion(0, 0, BitSet().apply { set(0, 3) })),
+        0, 0, 0, 3, guardKey = queueGuardKey(settings, false, false, "1.21.11"))
+    val issued = mutableListOf<Int>()
+    private lateinit var completion: (QueueResult) -> Unit
+    val engine = mockk<RegenEngine>(relaxed = true) {
+        every { queued(any(), any(), any()) } answers {
+            issued.add(secondArg())
+            completion = thirdArg()
+        }
+    }
+    val plugin = mockk<JavaPlugin> {
+        every { dataPath } returns root
+        every { logger } returns Logger.getAnonymousLogger().apply { level = Level.OFF }
+        every { server.minecraftVersion } returns "1.21.11"
+        every { server.pluginManager.isPluginEnabled(any<String>()) } returns false
+        every { server.averageTickTime } returns 12.0
+        every { server.tps } returns doubleArrayOf(20.0)
+    }
+    private val callbacks = LinkedBlockingQueue<Runnable>()
+    fun complete(result: QueueResult) = completion(result)
+    fun saved() = checkNotNull(store.loadOrNull())
+    fun flush() = checkNotNull(callbacks.poll(5, SECONDS)).run()
+    fun WorldQueue.pause() = command(listOf("queue", "pause")) {}
+    fun WorldQueue.resume() = command(listOf("queue", "resume", "vanilla", legacy.id)) {}
+
+    fun blockStore() {
+        Files.move(store.path, root.resolve("held"))
+        Files.createDirectory(store.path)
+    }
+
+    fun unblockStore() {
+        Files.delete(store.path)
+        Files.move(root.resolve("held"), store.path)
+    }
+
+    fun session(clean: Boolean = true, test: WorldQueue.() -> Unit) {
+        callbacks.clear()
+        val handle = mockk<ScheduledTask>(relaxed = true)
+        val tasks = LifecycleTaskScope(mockk<TaskScheduler> {
+            every { runSync(any()) } answers { callbacks.add(firstArg()); handle }
+        })
+        val activity = ActivityLedger(root.resolve("wilderness"))
+        val queue = WorldQueue(plugin, tasks, settings, activity, engine)
+        try {
+            activity.start(activity.load().get(5, SECONDS))
+            activity.watch(legacy.target, 50)
+            queue.attach(queue.load().get(5, SECONDS))
+            queue.test()
+        } finally {
+            val drain = queue.closeAsync()
+            tasks.close()
+            CompletableFuture.allOf(drain, activity.closeAsync(clean, drain)).get(5, SECONDS)
+        }
+    }
+}

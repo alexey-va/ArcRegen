@@ -9,7 +9,7 @@ import java.security.MessageDigest
 import java.util.concurrent.CompletableFuture
 import java.util.logging.Level
 
-/** One console-owned pass over a managed vanilla world. Only resume can start edits. */
+/** Only a console-confirmed pass over the same managed world may continue on restart. */
 internal class WorldQueue(
     private val plugin: JavaPlugin,
     private val tasks: LifecycleTaskScope,
@@ -25,8 +25,9 @@ internal class WorldQueue(
     private var recoveryHead: Int? = null
     private var filter: QueueFilter? = null
     private var filling = false
-    private var running = false
-    private var writing = false
+    private val running get() = plan?.running == true
+    private var write: CompletableFuture<QueuePlan>? = null
+    private val writing get() = write != null
     private var dirty = false
     private var closed = false
     private var fault: String? = null
@@ -35,8 +36,16 @@ internal class WorldQueue(
 
     fun attach(saved: QueuePlan?) {
         plan = saved ?: return
-        recoveryHead = saved.recoveryHead()
-        if (settings.managedVanilla && saved.remaining > 0) {
+        // Even a paused file can be from a shutdown mid-edit, before the first result or with prior deferrals.
+        recoveryHead = saved.next()
+        if (saved.running) {
+            try {
+                resumeTarget(saved)
+            } catch (error: Exception) {
+                failed(error)
+                checkpoint()
+            }
+        } else if (settings.managedVanilla && saved.remaining > 0) {
             val rule = settings.rules.single()
             if (!saved.matches(findWorld(rule.target)?.uid, findWorld(rule.reference)?.uid, guardKey())) {
                 fault = "Изменились мир, эталон, версия или защиты. Нужна новая проверка через queue rebuild"
@@ -55,8 +64,9 @@ internal class WorldQueue(
         val phase = when {
             fault != null -> "ошибка · пауза ($fault)"
             p.remaining == 0 -> "завершена"
+            writing && running -> "сохранение"
             running -> "в работе"
-            engine.queueBusy -> "остановка"
+            writing || engine.queueBusy -> "остановка"
             else -> "пауза"
         }
         val first = p.deferred.nextSetBit(0).takeIf { it >= 0 }?.let(p::chunk)
@@ -84,14 +94,33 @@ internal class WorldQueue(
             plugin.server.minecraftVersion)
     }
 
+    private fun resumeTarget(p: QueuePlan): World {
+        val (target, reference) = worlds()
+        check(p.matches(target.uid, reference.uid, guardKey())) {
+            "Изменились мир, эталон, версия или защиты. Перепроверьте очередь через queue rebuild"
+        }
+        check(p.created <= System.currentTimeMillis() && activity.covers(p.target, p.created)) {
+            "История действий после сканирования неполная"
+        }
+        return target
+    }
+
+    private fun stop() {
+        val current = plan ?: return
+        if (current.running) {
+            plan = current.copy(running = false)
+            dirty = true
+        }
+    }
+
     fun command(args: List<String>, reply: (String) -> Unit) {
         val action = args.getOrNull(1)?.lowercase()
         when {
             action == "status" && args.size == 2 -> reply(status())
             action == "pause" && args.size == 2 -> {
-                running = false
+                stop()
                 engine.pauseQueue()
-                if (!writing && dirty) checkpoint()
+                checkpoint()
                 reply(status())
             }
             action == "fill" && args.size == 3 || action == "rebuild" && args.size == 4 -> {
@@ -106,21 +135,18 @@ internal class WorldQueue(
             action == "resume" && args.size in 3..4 -> {
                 val p = checkNotNull(plan) { "Очередь пуста" }
                 check(!running && !filling && !writing && !engine.busy && p.remaining > 0) { "Проверьте /arcregen queue status" }
-                val (target, reference) = worlds()
+                val target = resumeTarget(p)
                 require(target.matchesWorld(args[2])) { "Неверный мир" }
-                check(p.matches(target.uid, reference.uid, guardKey())) {
-                    "Изменились мир, эталон, версия или защиты. Перепроверьте очередь через queue rebuild"
-                }
-                check(activity.covers(p.target, p.created)) { "История действий после сканирования неполная" }
                 if (args.size == 3) {
                     return reply("Без ожидания срока могут исчезнуть постройки вне приватов. " +
                         "Для запуска ${p.remaining} чанков подтвердите: /arcregen queue resume ${target.name} ${p.id}")
                 }
                 require(args[3] == p.id) { "Не совпадает номер очереди" }
                 check(!dirty) { "Не сохранён прогресс. Повторите /arcregen queue pause" }
-                plan = p.resumed()
+                plan = p.resumed().copy(running = true)
                 fault = null
-                running = true
+                dirty = true
+                checkpoint(reply)
                 reply(status())
             }
             else -> reply("/arcregen queue fill <мир> · status · pause · resume <мир>")
@@ -167,7 +193,7 @@ internal class WorldQueue(
     }
 
     private fun failed(error: Throwable) {
-        running = false
+        stop()
         fault = (error.cause ?: error).message ?: "сбой"
         plugin.logger.log(Level.WARNING, "Очередь приостановлена", error)
     }
@@ -183,41 +209,55 @@ internal class WorldQueue(
             engine.queued(p, index) { outcome ->
                 if (closed) return@queued
                 val result = if (index == recoveryHead && outcome == QueueResult.SKIPPED) QueueResult.DEFERRED else outcome
-                val next = p.advance(index, result)
-                if (result != QueueResult.HALT) recoveryHead = null
+                // A pause during the job supersedes the captured permission, even on a late success.
+                val current = checkNotNull(plan)
+                val next = current.advance(index, result)
+                recoveryHead = if (result == QueueResult.HALT) index else null
                 plan = next
-                if (result == QueueResult.HALT || next.next() == null) running = false
-                if (next !== p) dirty = true
+                if (result == QueueResult.HALT || next.next() == null) stop()
+                if (next !== current) dirty = true
                 // Commit the new cursor and the deferred entry atomically before issuing more work.
                 if (!running || result == QueueResult.DEFERRED || index < p.cursor ||
                     (next.total - next.remaining) % 32 == 0) checkpoint()
             }
         } catch (error: Exception) {
             failed(error)
+            checkpoint()
         }
     }
 
-    private fun checkpoint() {
+    private fun checkpoint(onStarted: ((String) -> Unit)? = null) {
         if (!dirty || writing) return
         val current = checkNotNull(plan)
-        writing = true
-        io.submit { store.write(current) }.whenComplete { _, failure ->
+        val saving = io.submit { store.write(current) }
+        write = saving
+        saving.whenComplete { _, failure ->
             tasks.runSync(token) {
                 if (closed) return@runSync
-                writing = false
-                if (failure != null) failed(failure) else {
+                write = null
+                if (failure != null) {
+                    failed(failure)
+                    // One attempt to revoke a previous running snapshot. Never loop on a disk fault.
+                    if (current.running) checkpoint()
+                } else {
                     dirty = plan !== current
-                    if (!running) plugin.logger.info(status())
+                    if (dirty) checkpoint()
+                    else if (!running) plugin.logger.info(status())
+                    else onStarted?.invoke(status())
                 }
             }
         }
     }
 
     fun closeAsync(): CompletableFuture<Unit> {
+        if (closed) return io.closeAsync()
         closed = true
-        running = false
         val pending = plan?.takeIf { dirty }
-        return if (pending == null) io.closeAsync() else io.closeAsync { store.write(pending) }
+        val saving = write
+        return if (pending == null) io.closeAsync() else io.closeAsync {
+            // The serial worker has drained. Its callback may never reach the stopped game thread.
+            store.write(if (saving?.isCompletedExceptionally == true) pending.copy(running = false) else pending)
+        }
     }
 }
 
