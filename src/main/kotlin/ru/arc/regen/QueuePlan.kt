@@ -22,6 +22,9 @@ internal data class QueuePlan(
     val remaining get() = total - changed - unchanged - skipped
     val id get() = created.toString(36)
 
+    fun matches(targetId: UUID?, referenceId: UUID?, guards: Long) =
+        target == targetId && reference == referenceId && guardKey == guards
+
     fun next(): Int? {
         var index = if (retryFrom == 0) cursor else regions.size * 1024
         while (index < regions.size * 1024) {

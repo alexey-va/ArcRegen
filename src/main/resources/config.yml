@@ -3,7 +3,7 @@
 # The inactivity timer also applies to manual jobs. A new monitor waits the full delay.
 # Only tracked player actions enter the queue. Merely loading a chunk never schedules it.
 # Opt in to expire-containers only if removing old containers AND their contents is intended.
-# It requires a positive inactivity timer and verified Minecraft 1.21.11 support.
+# It requires a positive inactivity timer and a supported server (1.21.11 or Paper/Purpur 26.3).
 # worlds:
 #   - target: survival
 #     reference: iris:survivalref

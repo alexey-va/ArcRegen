@@ -51,12 +51,13 @@ class ArcRegenPlugin : JavaPlugin() {
             saveDefaultConfig()
             // JavaPlugin.reloadConfig swallows parser errors and may silently fall back to unlocked defaults.
             val configured = RegenSettings.read(YamlConfiguration().apply { load(dataFolder.resolve("config.yml")) })
-            val settings = if (configured.rules.any { it.expireContainers } &&
+            val supported = if (configured.rules.any { it.expireContainers } &&
                 !ContainerEdits.supportsExpiry(server.minecraftVersion)) {
                 logger.warning("Container replacement is unverified on ${server.minecraftVersion}. Keeping container protection.")
                 configured.copy(rules = configured.rules.map { it.copy(expireContainers = false) })
             } else configured
-            val state = RegenActivity(this, lifecycle.tasks, settings)
+            val state = RegenActivity(this, lifecycle.tasks, supported)
+            val settings = state.settings
             activity = state
             lifecycle.registerHealth("regeneration") {
                 RuntimeHealthContribution(state = if (state.ready) RuntimeHealthState.UP else RuntimeHealthState.STARTING)

@@ -25,6 +25,78 @@ import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.io.path.createTempDirectory
 
 class VanillaReferencesTest : FunSpec({
+    test("26.3 selects a separate managed reference and leaves the 1.21.11 receipt and world untouched") {
+        withReference { server, _, target, reference, directory ->
+            val settings = rules()
+            val level = Files.createDirectory(directory.parent.resolve("level"))
+            Files.createFile(directory.resolve("level.dat"))
+            server.managed { refs ->
+                refs.select(settings) shouldBe settings
+                refs.remember(target, reference).get(5, SECONDS)
+            }
+            val marker = directory.resolve(".arcregen-reference")
+            val original = Files.readString(marker)
+            every { server.minecraftVersion } returns "26.3"
+            server.managed(level) { refs ->
+                val switched = refs.select(settings)
+                switched.rules.single() shouldBe settings.rules.single().copy(reference = "reference_26_3")
+                refs.read(switched.rules).get(5, SECONDS) shouldBe emptyList()
+                shouldThrow<IllegalStateException> { refs.validate(target, reference) }
+                val fresh = server.vanilla("reference_26_3")
+                val key = fresh.key
+                val destination = Files.createDirectories(level.resolve("dimensions/minecraft/reference_26_3"))
+                every { fresh.worldPath } returns destination
+                every { server.getWorld(key) } returns fresh
+                every { server.getWorld("reference_26_3") } returns fresh
+                refs.remember(target, fresh).get(5, SECONDS)
+                refs.validate(target, fresh)
+                Files.readString(destination.resolve(".arcregen-reference")) shouldBe
+                    "reference_26_3 ${target.uid} ${fresh.uid} 26.3"
+            }
+            Files.readString(marker) shouldBe original
+            server.managed(level) { refs ->
+                val switched = refs.select(settings)
+                // Missing Paper metadata must not let WorldCreator build a new world over the saved reference.
+                shouldThrow<ExecutionException> { refs.read(switched.rules).get(5, SECONDS) }
+                verify(exactly = 0) { server.createWorld(any()) }
+            }
+            every { server.minecraftVersion } returns "1.21.11"
+            server.managed { refs ->
+                refs.select(settings) shouldBe settings
+                refs.read(settings.rules).get(5, SECONDS).single().reference shouldBe reference.uid
+            }
+        }
+    }
+
+    test("a foreign, corrupt or ambiguous legacy binding never authorizes switching slots") {
+        withReference { server, _, target, reference, directory ->
+            val level = Files.createDirectory(directory.parent.resolve("level"))
+            val marker = directory.resolve(".arcregen-reference")
+            Files.createFile(directory.resolve("level.dat"))
+            server.managed { it.remember(target, reference).get(5, SECONDS) }
+            val original = Files.readString(marker)
+            every { server.minecraftVersion } returns "26.3"
+            server.managed(level) { refs ->
+                val wrong = UUID.randomUUID()
+                every { server.getWorld(wrong) } returns null
+                for (value in listOf(original.replace(target.uid.toString(), wrong.toString()),
+                    original.replace(reference.uid.toString(), wrong.toString()),
+                    original.replace("1.21.11", "26.2"))) {
+                    Files.writeString(marker, value)
+                    shouldThrow<IllegalStateException> { refs.select(rules()) }
+                    Files.readString(marker) shouldBe value
+                }
+                Files.writeString(marker, "truncated")
+                shouldThrow<IllegalArgumentException> { refs.select(rules()) }
+                Files.writeString(marker, original)
+                val duplicate = Files.createDirectories(level.resolve("dimensions/minecraft/reference"))
+                Files.writeString(duplicate.resolve(".arcregen-reference"), original)
+                shouldThrow<IllegalStateException> { refs.select(rules()) }
+                verify(exactly = 0) { server.createWorld(any()) }
+            }
+        }
+    }
+
     test("a preloaded world cannot become a managed reference without a verified receipt") {
         withReference { server, terrain, target, reference, _ ->
             val settings = rules()
@@ -118,8 +190,8 @@ private fun rules(reference: String = "reference") = RegenSettings.read(YamlConf
     set("worlds", listOf(mapOf("target" to "vanilla", "reference" to reference)))
 })
 
-private fun Server.managed(run: (VanillaReferences) -> Unit) {
-    val refs = VanillaReferences(this, managedVanilla = true)
+private fun Server.managed(level: Path? = null, run: (VanillaReferences) -> Unit) {
+    val refs = VanillaReferences(this, managedVanilla = true, level)
     try {
         run(refs)
     } finally {

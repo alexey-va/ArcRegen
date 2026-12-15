@@ -22,8 +22,18 @@ internal object ContainerEdits {
 
     fun isContainer(material: Material): Boolean = material in types
 
-    // On 1.21.11 CraftBlock removes the old tile before writing the new block.
-    fun supportsExpiry(minecraftVersion: String): Boolean = minecraftVersion == "1.21.11"
+    // CraftBlock 1.21.11 removes the old tile first. On 26.3 setBlockData(false) still runs
+    // preRemoveSideEffects. Paper's own revertPlace(false) also skips those effects (flags 818).
+    private val revertPlace by lazy {
+        protectionRead(null) {
+            Class.forName("org.bukkit.craftbukkit.block.CraftBlockState")
+                .getMethod("revertPlace", Boolean::class.javaPrimitiveType)
+                .takeIf { it.returnType == Boolean::class.javaPrimitiveType }
+        }
+    }
+
+    fun supportsExpiry(minecraftVersion: String): Boolean =
+        minecraftVersion == "1.21.11" || minecraftVersion == "26.3" && revertPlace != null
 
     fun check(block: Block, target: BlockData, inClip: (Int, Int, Int) -> Boolean): String? {
         val existing = isContainer(block.type)
@@ -47,13 +57,23 @@ internal object ContainerEdits {
         return MessageDigest.getInstance("SHA-256").digest(payload)
     }
 
-    fun replace(block: Block, target: BlockData, snapshot: Container?) {
+    fun replace(block: Block, target: BlockData, snapshot: Container?, minecraftVersion: String) {
+        check(supportsExpiry(minecraftVersion)) { "container_unavailable" }
         val original = block.blockData
         check(isContainer(original.material) == (snapshot != null)) { "container_unavailable" }
         checkSnapshot(block, original, snapshot)
         try {
-            // CraftBukkit preserves the tile when only the BlockData changes. Start with a new one.
-            if (snapshot?.type == target.material) write(block, Material.AIR.createBlockData())
+            if (snapshot != null && minecraftVersion == "26.3") {
+                val air = Material.AIR.createBlockData().createBlockState().copy(block.location)
+                check(air.isPlaced && air.block == block && air.type == Material.AIR &&
+                    checkNotNull(revertPlace).invoke(air, false) == true && block.type == Material.AIR) {
+                    "container_unavailable"
+                }
+                if (target.material == Material.AIR) return
+            } else if (snapshot?.type == target.material) {
+                // CraftBukkit preserves the tile when only the BlockData changes.
+                write(block, Material.AIR.createBlockData())
+            }
             write(block, target)
         } catch (failure: Exception) {
             try {

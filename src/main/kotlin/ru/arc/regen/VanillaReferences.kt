@@ -8,9 +8,11 @@ import org.bukkit.WorldType
 import ru.arc.core.BoundedAsyncExecutor
 import ru.arc.persistence.AtomicFileStore
 import java.io.DataInputStream
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.util.Optional
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -28,20 +30,22 @@ internal fun World.checkVanillaSlot(server: Server, expected: String, directory:
 }
 
 /** Paper does not load secondary vanilla dimensions on startup. Only follow a receipt inside our own reference. */
-internal class VanillaReferences(private val server: Server, private val managedVanilla: Boolean = false) {
+internal class VanillaReferences(
+    private val server: Server, private val managedVanilla: Boolean = false, private val level: Path? = server.paperLevel(),
+) {
     private val worker = BoundedAsyncExecutor("arcregen-references", capacity = 4)
-    private val level = server.paperLevel()
     private val container = server.worldContainer.toPath()
     private val version = server.minecraftVersion
     private val root = level?.resolve("dimensions")?.resolve("minecraft") ?: container
     private val valid = Regex("[a-z0-9][a-z0-9_-]{0,47}")
     private val owned = ConcurrentHashMap<String, Receipt>()
+    private var retired: Receipt? = null
 
     internal data class Receipt(val name: String, val target: UUID, val reference: UUID, val version: String)
 
-    private fun store(name: String): AtomicFileStore<Receipt>? {
+    private fun store(name: String, parent: Path = root): AtomicFileStore<Receipt>? {
         require(valid.matches(name))
-        val directory = root.resolve(name)
+        val directory = parent.resolve(name)
         if (!Files.isDirectory(directory, NOFOLLOW_LINKS) || Files.isSymbolicLink(container) || Files.isSymbolicLink(root) ||
             level != null && (Files.isSymbolicLink(level) || Files.isSymbolicLink(level.resolve("dimensions")))) return null
         return AtomicFileStore(directory, Path.of(".arcregen-reference"), 512, {
@@ -53,24 +57,80 @@ internal class VanillaReferences(private val server: Server, private val managed
         })
     }
 
-    // Paper 1.21 persists this pair of longs eagerly. Paper 26 stores the UUID in dimension metadata.
-    private fun checkWorldId(record: Receipt) {
-        if (level != null) return
-        val file = root.resolve(record.name).resolve("uid.dat")
+    // Called during plugin enable, before any world creation, scheduling or queue activation.
+    fun select(settings: RegenSettings): RegenSettings {
+        if (!managedVanilla || version != "26.3") return settings
+        check(level != null) { "Не найден каталог уровня Paper 26.3" }
+        val rule = settings.rules.single()
+        val name = rule.reference
+        val next = "${name}_26_3"
+        val locations = listOf(container, root).filterNot {
+            Files.notExists(it.resolve(name).resolve(".arcregen-reference"), NOFOLLOW_LINKS)
+        }
+        if (locations.isEmpty()) {
+            check(Files.notExists(root.resolve(next).resolve(".arcregen-reference"), NOFOLLOW_LINKS)) {
+                "Утеряна исходная привязка эталона $name"
+            }
+            return settings
+        }
+        val parent = checkNotNull(locations.singleOrNull()) { "Две привязки эталона $name" }
+        val previous = checkNotNull(store(name, parent)?.loadOrNull()) { "Не удалось прочитать привязку эталона $name" }
+        if (parent == root && previous.version == version) return settings
+        check(previous.version == "1.21.11" && previous.target != previous.reference &&
+            server.getWorld(previous.target)?.matchesWorld(rule.target) == true && valid.matches(next) &&
+            rule.target.removePrefix("minecraft:") != next) { "Проверьте версию и привязку эталона $name" }
+        val legacy = container.resolve(name)
+        val migrated = root.resolve(name)
+        if (Files.notExists(migrated, NOFOLLOW_LINKS)) {
+            check(Files.isRegularFile(legacy.resolve("level.dat"), NOFOLLOW_LINKS)) { "Проверьте каталог эталона $name" }
+            checkLegacyId(previous, legacy)
+        } else {
+            // Paper may import the dimension without moving plugin-owned files from the legacy folder.
+            checkPaperId(previous, migrated)
+            if (parent == container && !Files.notExists(legacy.resolve("uid.dat"), NOFOLLOW_LINKS)) {
+                checkLegacyId(previous, legacy)
+            }
+        }
+        retired = previous
+        return settings.copy(rules = listOf(rule.copy(reference = next)))
+    }
+
+    private fun checkLegacyId(record: Receipt, directory: Path) {
+        val file = directory.resolve("uid.dat")
         check(Files.isRegularFile(file, NOFOLLOW_LINKS) && Files.size(file) == 16L &&
             DataInputStream(Files.newInputStream(file, NOFOLLOW_LINKS)).use {
                 UUID(it.readLong(), it.readLong()) == record.reference
             }) { "Не совпадает uid.dat эталона ${record.name}" }
     }
 
+    // Verify a migrated, unloaded dimension without opening it: WorldCreator may otherwise
+    // create new metadata. Use the server's bounded NBT parser only on the matching layout.
+    private fun checkPaperId(record: Receipt, directory: Path) {
+        val file = directory.resolve("data/paper/metadata.dat")
+        check(Files.isDirectory(directory, NOFOLLOW_LINKS) &&
+            !Files.isSymbolicLink(directory.resolve("data")) && !Files.isSymbolicLink(file.parent) &&
+            Files.isRegularFile(file, NOFOLLOW_LINKS)) { "Нет метаданных эталона ${record.name}" }
+        val limit = Class.forName("net.minecraft.nbt.NbtAccounter")
+        val tag = Class.forName("net.minecraft.nbt.NbtIo").getMethod("readCompressed", Path::class.java, limit)
+            .invoke(null, file, limit.getMethod("create", Long::class.javaPrimitiveType).invoke(null, 65536L))
+        val data = tag.javaClass.getMethod("getCompoundOrEmpty", String::class.java).invoke(tag, "data")
+        val id = (data.javaClass.getMethod("getIntArray", String::class.java).invoke(data, "uuid") as Optional<*>)
+            .orElseThrow() as IntArray
+        val bytes = ByteBuffer.allocate(16)
+        check(id.size == 4) { "Некорректный UUID эталона ${record.name}" }
+        bytes.asIntBuffer().put(id)
+        check(UUID(bytes.long, bytes.long) == record.reference) { "Не совпадает UUID эталона ${record.name}" }
+    }
+
     fun remember(target: World, reference: World): CompletableFuture<Receipt> {
         val record = Receipt(reference.key.key, target.uid, reference.uid, version)
-        require(record.target != record.reference && target.generator == null && reference.generator == null)
+        require(record.target != record.reference && record.reference != retired?.reference &&
+            target.generator == null && reference.generator == null)
         reference.checkVanillaSlot(server, record.name, root.resolve(record.name))
         return worker.submit {
             val receipt = checkNotNull(store(record.name)) { "Не найден каталог эталона" }
             check(Files.notExists(receipt.path, NOFOLLOW_LINKS)) { "У эталона уже есть привязка" }
-            checkWorldId(record)
+            if (level == null) checkLegacyId(record, root.resolve(record.name))
             receipt.write(record).also { owned[it.name] = it }
         }
     }
@@ -79,7 +139,11 @@ internal class VanillaReferences(private val server: Server, private val managed
         val names = rules.map { it.reference.removePrefix("minecraft:") }.filter(valid::matches).distinct()
         return worker.submit { names.mapNotNull { name ->
             if (Files.notExists(root.resolve(name).resolve(".arcregen-reference"), NOFOLLOW_LINKS)) null
-            else checkNotNull(store(name)?.loadOrNull()) { "Не удалось прочитать привязку эталона $name" }.also(::checkWorldId)
+            else checkNotNull(store(name)?.loadOrNull()) { "Не удалось прочитать привязку эталона $name" }.also {
+                check(it.reference != retired?.reference) { "У эталонов совпадают идентификаторы" }
+                if (level == null) checkLegacyId(it, root.resolve(name))
+                else if (version == "26.3") checkPaperId(it, root.resolve(name))
+            }
         } }
     }
 

@@ -36,6 +36,12 @@ internal class WorldQueue(
     fun attach(saved: QueuePlan?) {
         plan = saved ?: return
         recoveryHead = saved.recoveryHead()
+        if (settings.managedVanilla && saved.remaining > 0) {
+            val rule = settings.rules.single()
+            if (!saved.matches(findWorld(rule.target)?.uid, findWorld(rule.reference)?.uid, guardKey())) {
+                fault = "Изменились мир, эталон, версия или защиты. Нужна новая проверка через queue rebuild"
+            }
+        }
         plugin.logger.info(status())
     }
 
@@ -74,7 +80,8 @@ internal class WorldQueue(
     // A provider that existed at fill must not silently become optional across a restart.
     private fun guardKey(): Long {
         val manager = plugin.server.pluginManager
-        return queueGuardKey(settings, manager.isPluginEnabled("Lands"), manager.isPluginEnabled("WorldGuard"))
+        return queueGuardKey(settings, manager.isPluginEnabled("Lands"), manager.isPluginEnabled("WorldGuard"),
+            plugin.server.minecraftVersion)
     }
 
     fun command(args: List<String>, reply: (String) -> Unit) {
@@ -100,10 +107,10 @@ internal class WorldQueue(
                 val p = checkNotNull(plan) { "Очередь пуста" }
                 check(!running && !filling && !writing && !engine.busy && p.remaining > 0) { "Проверьте /arcregen queue status" }
                 val (target, reference) = worlds()
-                require(target.matchesWorld(args[2]) && target.uid == p.target && reference.uid == p.reference) {
-                    "Изменилась привязка очереди"
+                require(target.matchesWorld(args[2])) { "Неверный мир" }
+                check(p.matches(target.uid, reference.uid, guardKey())) {
+                    "Изменились мир, эталон, версия или защиты. Перепроверьте очередь через queue rebuild"
                 }
-                check(p.guardKey == guardKey()) { "Изменились защиты. Перепроверьте очередь" }
                 check(activity.covers(p.target, p.created)) { "История действий после сканирования неполная" }
                 if (args.size == 3) {
                     return reply("Без ожидания срока могут исчезнуть постройки вне приватов. " +
@@ -214,8 +221,10 @@ internal class WorldQueue(
     }
 }
 
-internal fun queueGuardKey(settings: RegenSettings, lands: Boolean, worldGuard: Boolean): Long {
+internal fun queueGuardKey(settings: RegenSettings, lands: Boolean, worldGuard: Boolean, minecraftVersion: String): Long {
     val features = listOf(lands, worldGuard, settings.requireLands, settings.requireWorldGuard,
         settings.claimRadius, settings.playerRadius, settings.blockProviders.sorted())
-    return ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(features.toString().encodeToByteArray())).long
+    // Keep existing ARQ1/ARQ2 passes resumable only on the version that created them.
+    val binding = if (minecraftVersion == "1.21.11") features.toString() else "$minecraftVersion $features"
+    return ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(binding.encodeToByteArray())).long
 }

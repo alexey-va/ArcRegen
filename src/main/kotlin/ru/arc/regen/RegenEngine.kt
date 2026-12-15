@@ -847,7 +847,7 @@ internal class RegenEngine(
                         check(ContainerEdits.fingerprint(original).contentEquals(inventories[index])) { "changed_during_work" }
                         originals[index] = original
                     }
-                    ContainerEdits.replace(block, change.after, original)
+                    ContainerEdits.replace(block, change.after, original, plugin.server.minecraftVersion)
                 }
             } else {
                 val change = diff.biomes[index - diff.blocks.size].direction(undo)

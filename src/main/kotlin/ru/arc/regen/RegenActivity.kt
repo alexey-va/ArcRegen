@@ -19,9 +19,10 @@ internal fun due(last: Long?, delay: Long, now: Long) = delay > 0 && last != nul
 internal class RegenActivity(
     private val plugin: JavaPlugin,
     private val tasks: LifecycleTaskScope,
-    private val settings: RegenSettings,
+    private val configured: RegenSettings,
 ) : Listener {
-    private val references = VanillaReferences(plugin.server, settings.managedVanilla)
+    private val references = VanillaReferences(plugin.server, configured.managedVanilla)
+    val settings = references.select(configured)
     private val terrain = TerrainSources(plugin, settings.legacyIris)
     private val wilderness = ActivityLedger(plugin.dataPath.resolve("wilderness"))
     private val unclaimed = ActivityLedger(plugin.dataPath.resolve("unclaimed"))
@@ -36,7 +37,11 @@ internal class RegenActivity(
     val tracked get() = wilderness.size + unclaimed.size
 
     fun start(onReady: () -> Unit, onFailure: (Throwable) -> Unit) {
-        plugin.server.pluginManager.registerEvents(ReferenceAccess(plugin, settings), plugin)
+        val guarded = if (configured === settings) settings else {
+            plugin.logger.info("Новый эталон ${settings.rules.single().reference}. Прежний эталон сохранён.")
+            settings.copy(rules = configured.rules + settings.rules)
+        }
+        plugin.server.pluginManager.registerEvents(ReferenceAccess(plugin, guarded), plugin)
         plugin.server.pluginManager.registerEvents(this, plugin)
         plugin.server.pluginManager.registerEvents(PlayerBlockActivity(::activity), plugin)
         val token = tasks.token()

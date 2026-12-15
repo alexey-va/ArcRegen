@@ -78,9 +78,18 @@ class ContainerEditsTest : FunSpec({
         }
     }
 
-    test("expiry is limited to the runtime version with verified no-drop replacement") {
+    test("expiry fails closed without the 26.3 CraftBlockState removal method") {
         ContainerEdits.supportsExpiry("1.21.11") shouldBe true
         ContainerEdits.supportsExpiry("26.3") shouldBe false
+        ContainerEdits.supportsExpiry("26.4") shouldBe false
+        MockBukkitTestRuntime.open().use {
+            val fixture = ContainerEditFixture()
+            shouldThrow<IllegalStateException> {
+                ContainerEdits.replace(fixture.block, fixture.target, fixture.originalState, "26.3")
+            }.message shouldBe "container_unavailable"
+            fixture.writes shouldBe emptyList()
+            verify(exactly = 0) { fixture.originalState.update(any(), any()) }
+        }
     }
 
     test("the boundary leaves only the linked pair intact, not the surrounding terrain") {
@@ -173,7 +182,7 @@ class ContainerEditsTest : FunSpec({
             val fixture = ContainerEditFixture()
             val snapshot = ContainerEdits.capture(fixture.block)
             snapshot shouldBe fixture.originalState
-            ContainerEdits.replace(fixture.block, fixture.target, snapshot)
+            ContainerEdits.replace(fixture.block, fixture.target, snapshot, "1.21.11")
             fixture.writes shouldBe listOf(Material.AIR, Material.BARREL)
             fixture.block.blockData shouldBe fixture.target
             verify(exactly = 0) {
@@ -200,7 +209,7 @@ class ContainerEditsTest : FunSpec({
             val fixture = ContainerEditFixture().apply { failPlacement = true }
             val snapshot = ContainerEdits.capture(fixture.block)
             shouldThrow<IllegalStateException> {
-                ContainerEdits.replace(fixture.block, fixture.target, snapshot)
+                ContainerEdits.replace(fixture.block, fixture.target, snapshot, "1.21.11")
             }.message shouldBe "failed target placement"
             fixture.block.blockData shouldBe fixture.original
             verify(exactly = 1) { fixture.originalState.update(true, false) }
