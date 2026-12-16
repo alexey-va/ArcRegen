@@ -80,6 +80,10 @@ internal class RegenActivity(
                             }
                         }
                         tasks.runTimer(settings.interval, settings.interval, ::scan)
+                        if (settings.managedVanilla) {
+                            val poll = worldQueue.pollTicks
+                            tasks.runTimer(poll, poll) { if (ready) worldQueue.tick() }
+                        }
                     }
                     fun markReady() {
                         val now = System.currentTimeMillis()
@@ -134,8 +138,7 @@ internal class RegenActivity(
     }
 
     private fun scan() {
-        if (!ready || engine.busy || engine.manualPending) return
-        if (worldQueue.holdsAutomatic) return worldQueue.tick()
+        if (!ready || worldQueue.holdsAutomatic || engine.busy || engine.manualPending) return
         val now = System.currentTimeMillis()
         nextRelease = !nextRelease
         for (release in listOf(nextRelease, !nextRelease)) {

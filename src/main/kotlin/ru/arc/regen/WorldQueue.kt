@@ -31,6 +31,8 @@ internal class WorldQueue(
     private var dirty = false
     private var closed = false
     private var fault: String? = null
+    private val pace = QueuePace(settings.interval, settings.adaptiveQueue)
+    val pollTicks get() = pace.pollTicks
 
     fun load(): CompletableFuture<QueuePlan?> = io.submit { store.loadOrNull() }
 
@@ -71,9 +73,14 @@ internal class WorldQueue(
         }
         val first = p.deferred.nextSetBit(0).takeIf { it >= 0 }?.let(p::chunk)
         val pending = if (first == null) "" else " (первый ${first.x} ${first.z})"
+        val speed = when {
+            !running || !settings.adaptiveQueue -> ""
+            pace.multiplier == 0 -> "темп=ожидание снижения нагрузки, "
+            else -> "темп=×${pace.multiplier}, "
+        }
         return "Очередь $phase · id=${p.id}, всего=${p.total}, осталось=${p.remaining}, " +
             "восстановлено=${p.changed}, совпало=${p.unchanged}, пропущено=${p.skipped}, " +
-            "отложено=${p.deferred.cardinality()}$pending, " +
+            "отложено=${p.deferred.cardinality()}$pending, $speed" +
             "Lands=${p.lands}, WorldGuard=${p.worldGuard}, граница=${p.outside}, " +
             "таймер=обход для очереди, сохранено=${!dirty && !writing && !engine.queueBusy}"
     }
@@ -108,6 +115,7 @@ internal class WorldQueue(
     private fun stop() {
         val current = plan ?: return
         if (current.running) {
+            pace.reset()
             plan = current.copy(running = false)
             dirty = true
         }
@@ -199,10 +207,11 @@ internal class WorldQueue(
     }
 
     fun tick() {
-        if (closed || !running || writing || engine.busy || engine.manualPending) return
+        if (closed || !running) return
         val p = plan ?: return
         try {
-            if (plugin.server.averageTickTime > 40.0 || plugin.server.tps[0] < 19.0) return
+            val available = !writing && !engine.busy && !engine.manualPending
+            if (!pace.allow(plugin.server.averageTickTime, plugin.server.tps[0], available)) return
             check(p.guardKey == guardKey()) { "Изменились защиты очереди" }
             check(activity.covers(p.target, p.created)) { "История действий после сканирования неполная" }
             val index = checkNotNull(p.next())

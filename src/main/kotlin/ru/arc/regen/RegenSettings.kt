@@ -24,6 +24,7 @@ data class RegenSettings(
     val requireLands: Boolean,
     val requireWorldGuard: Boolean,
     val blockProviders: Set<String>,
+    val adaptiveQueue: Boolean = false,
 ) {
     fun rule(world: World) = rules.singleOrNull { it.target == world.name || it.target == world.key.toString() }
 
@@ -71,7 +72,7 @@ data class RegenSettings(
                 number("queue-interval-ticks", 40, 20..72000).toLong(), number("max-block-changes", 8192, 1..65536),
                 number("max-biome-changes", 64, 0..4096), number("tick-budget-ms", 2, 1..10) * 1_000_000L,
                 flag("allow-legacy-iris"), flag("bound-worlds-only") || managed, flag("console-only"),
-                managed, flag("require-lands"), flag("require-worldguard"), required)
+                managed, flag("require-lands"), flag("require-worldguard"), required, flag("adaptive-queue"))
         }
     }
 }

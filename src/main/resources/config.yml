@@ -18,6 +18,9 @@ worlds: []
 player-radius: 2
 claim-radius: 2
 queue-interval-ticks: 40
+# Allow a confirmed vanilla queue to run up to four times as often under light load.
+# This never changes the regular inactivity scan or the work budget per tick.
+adaptive-queue: false
 max-block-changes: 8192
 max-biome-changes: 64
 tick-budget-ms: 2

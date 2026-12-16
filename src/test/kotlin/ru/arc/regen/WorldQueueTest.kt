@@ -23,6 +23,46 @@ import java.util.logging.Logger
 import kotlin.io.path.createTempDirectory
 
 class WorldQueueTest : FunSpec({
+    test("adaptive jobs respect the busy engine, checkpoint and manual pause without changing a saved pass") {
+        withQueue {
+            store.write(legacy.copy(running = true))
+            session(adaptive = true) {
+                pollTicks shouldBe 5L
+                every { engine.busy } returns true
+                repeat(80) { tick() }
+                status().contains("темп=×4") shouldBe true
+                issued shouldBe emptyList()
+                every { engine.busy } returns false
+                tick()
+                complete(QueueResult.DEFERRED)
+                repeat(8) { tick() }
+                issued shouldBe listOf(0)
+                flush()
+                tick()
+                complete(QueueResult.CHANGED)
+                pause()
+                flush()
+                repeat(80) { tick() }
+                issued shouldBe listOf(0, 1)
+                saved().running shouldBe false
+                saved().deferred[0] shouldBe true
+                resume()
+                flush()
+                repeat(7) { tick() }
+                status().contains("темп=×1") shouldBe true
+                issued shouldBe listOf(0, 1)
+                every { plugin.server.averageTickTime } returns 41.0
+                tick()
+                status().contains("ожидание снижения нагрузки") shouldBe true
+                issued shouldBe listOf(0, 1)
+                every { plugin.server.averageTickTime } returns 12.0
+                repeat(8) { tick() }
+                issued shouldBe listOf(0, 1, 2)
+                complete(QueueResult.CHANGED)
+            }
+        }
+    }
+
     test("only a confirmed legacy pass restarts, saving its cursor across two clean stops and a manual pause") {
         withQueue {
             store.write(legacy)
@@ -363,14 +403,14 @@ private class QueueFixture(target: UUID, reference: UUID) {
         Files.move(root.resolve("held"), store.path)
     }
 
-    fun session(clean: Boolean = true, test: WorldQueue.() -> Unit) {
+    fun session(clean: Boolean = true, adaptive: Boolean = false, test: WorldQueue.() -> Unit) {
         callbacks.clear()
         val handle = mockk<ScheduledTask>(relaxed = true)
         val tasks = LifecycleTaskScope(mockk<TaskScheduler> {
             every { runSync(any()) } answers { callbacks.add(firstArg()); handle }
         })
         val activity = ActivityLedger(root.resolve("wilderness"))
-        val queue = WorldQueue(plugin, tasks, settings, activity, engine)
+        val queue = WorldQueue(plugin, tasks, settings.copy(adaptiveQueue = adaptive), activity, engine)
         try {
             activity.start(activity.load().get(5, SECONDS))
             activity.watch(legacy.target, 50)
