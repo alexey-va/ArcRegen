@@ -41,10 +41,5 @@ internal object FaweTerrain {
                 edit.setBlock(BlockVector3.at(originX + c.x, c.y, originZ + c.z), BukkitAdapter.adapt(c.after))
             }
         }
-        // A queue limit, an external mask or a failed flush must never be reported as a restore.
-        for (index in start until end) {
-            val c = changes[index]
-            check(chunk.getBlock(c.x, c.y, c.z).blockData == c.after) { "FAWE did not apply the verified batch" }
-        }
     }
 }

@@ -67,6 +67,7 @@ internal class WorldQueue(
             fault != null -> "ошибка · пауза ($fault)"
             p.remaining == 0 -> "завершена"
             writing && running -> "сохранение"
+            running && engine.writeBlocker != null -> "ожидание CoreProtect"
             running -> "в работе"
             writing || engine.queueBusy -> "остановка"
             else -> "пауза"
@@ -210,7 +211,7 @@ internal class WorldQueue(
         if (closed || !running) return
         val p = plan ?: return
         try {
-            val available = !writing && !engine.busy && !engine.manualPending
+            val available = !writing && !engine.busy && !engine.manualPending && engine.writeBlocker == null
             if (!pace.allow(plugin.server.averageTickTime, plugin.server.tps[0], available)) return
             check(p.guardKey == guardKey()) { "Изменились защиты очереди" }
             check(activity.covers(p.target, p.created)) { "История действий после сканирования неполная" }

@@ -138,7 +138,7 @@ internal class RegenActivity(
     }
 
     private fun scan() {
-        if (!ready || worldQueue.holdsAutomatic || engine.busy || engine.manualPending) return
+        if (!ready || worldQueue.holdsAutomatic || engine.busy || engine.manualPending || engine.writeBlocker != null) return
         val now = System.currentTimeMillis()
         nextRelease = !nextRelease
         for (release in listOf(nextRelease, !nextRelease)) {

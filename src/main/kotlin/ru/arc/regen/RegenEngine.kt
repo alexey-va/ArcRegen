@@ -40,6 +40,13 @@ internal class RegenEngine(
     private val restored: (ChunkId) -> Unit,
 ) {
     private val guards = ChunkGuards(plugin)
+    private val history = openHistory(plugin)
+    val historyHealthy get() = history?.healthy == true
+    val writeBlocker get() = when {
+        history?.ready != true -> HISTORY_UNAVAILABLE
+        history.congested -> HISTORY_BUSY
+        else -> null
+    }
     private val tickets = PaperChunkTicketRegistry(plugin)
     private val worker = BoundedAsyncExecutor("arcregen-compare", capacity = 1)
     // A verification step can be a single cheap read. Let the tick budget, not a
@@ -91,6 +98,10 @@ internal class RegenEngine(
         return pending.get(owner)?.let { "Ваша проверка — ${it.overview}" } ?: "Последнее задание — $last"
     }
 
+    fun debug() = (history?.status() ?: "CoreProtect=false") +
+        ", FAWE=${fawe?.isEnabled == true}, задание=${active?.progress() ?: "нет"}" +
+        (writeBlocker?.let { ". $it" } ?: "")
+
     fun playerStatus(owner: String, reply: (String) -> Unit) {
         val batch = active
         when {
@@ -103,6 +114,7 @@ internal class RegenEngine(
     fun prompt(owner: String, reply: (String) -> Unit) {
         if (busy) return
         val plan = pending.get(owner) ?: return
+        writeBlocker?.let { return reply(it) }
         if (plan.repeatCommand != null) {
             if (!plan.selection.force) {
                 reply("Подходит чанков — ${plan.approved.size}. Повторите ${plan.repeatCommand}")
@@ -198,6 +210,7 @@ internal class RegenEngine(
     private fun start(batch: Batch) {
         check(!closed && !busy) { "Выполняется другое задание. /arcregen status" }
         batch.checkAuthority()
+        if (!batch.previewOnly && batch.queuedAt == null) writeBlocker?.let { error(it) }
         if (batch.owner != null) pending.drop(batch.owner)
         if (batch.selection.force && !batch.previewOnly) {
             plugin.logger.info("Force confirmed by ${batch.owner} for ${batch.target.name} ${batch.selection.area.label}, chunks=${batch.total}")
@@ -395,6 +408,7 @@ internal class RegenEngine(
             if (actor == null) reply(last)
             else if (!confirm || repeatCommand == null) reply(lastBrief)
             if (confirm) {
+                writeBlocker?.let { return reply(it) }
                 val next = Preview(selection, approved, checkNotNull(owner), claims = claims, overview = last, repeatCommand = repeatCommand)
                 touched.forEach(next::touch)
                 pending.save(next)
@@ -656,9 +670,14 @@ internal class RegenEngine(
                 }
             }
             if (batch.previewOnly || diff.size == 0) return true
+            val history = checkNotNull(history) { HISTORY_UNAVAILABLE }
+            check(history.ready) { HISTORY_UNAVAILABLE }
             // A Bukkit plugin ticket promotes a chunk to entity-ticking and can generate neighbours.
             // Only pin the target when the verified changes are actually going to be written.
             if (written == 0) {
+                // WorldQueue already admitted this one chunk. A late backlog should delay the next
+                // poll, not turn an otherwise healthy confirmed pass into a persistent manual pause.
+                if (batch.queuedAt == null) check(!history.congested) { HISTORY_BUSY }
                 retain(chunk)
                 checkTarget()
             }
@@ -673,7 +692,9 @@ internal class RegenEngine(
                 failedBatch = start
                 written = end
                 try {
-                    FaweTerrain.write(chunk, diff.blocks, start, end)
+                    history.batch(chunk, diff.blocks, start, end) {
+                        FaweTerrain.write(chunk, diff.blocks, start, end)
+                    }
                 } catch (failure: LinkageError) {
                     throw IllegalStateException("FAWE API mismatch", failure)
                 }
@@ -685,8 +706,10 @@ internal class RegenEngine(
                 do {
                     process(chunk, diff, written, true)
                     written++
+                    check(history.ready) { HISTORY_UNAVAILABLE }
                 } while (written < diff.size && written - diff.containerStart !in diff.batchEnds)
             }
+            check(history.ready) { HISTORY_UNAVAILABLE }
             if (written != diff.size) return false
             if (diff.biomes.isNotEmpty()) target.refreshChunk(id.x, id.z)
             return true
@@ -809,7 +832,9 @@ internal class RegenEngine(
                 if (!tile) {
                     if (SignEdits.isSign(diff.blocks[index].before.material)) {
                         check(batch.selection.force) { "block_entity" }
-                        if (undo) SignEdits.restore(block, change.after, checkNotNull(signs[index]))
+                        if (undo) checkNotNull(history).edit(block, change) {
+                            SignEdits.restore(block, change.after, checkNotNull(signs[index]))
+                        }
                         else {
                             val original = SignEdits.capture(block)
                             val hash = SignEdits.fingerprint(original)
@@ -818,12 +843,14 @@ internal class RegenEngine(
                             else {
                                 check(hash.contentEquals(inventories[index])) { "changed_during_work" }
                                 signs[index] = original
-                                SignEdits.replace(block, change.after, original)
+                                checkNotNull(history).edit(block, change, original) {
+                                    SignEdits.replace(block, change.after, original)
+                                }
                             }
                         }
                         return
                     }
-                    if (write) block.setBlockData(change.after, false)
+                    if (write) checkNotNull(history).edit(block, change) { block.setBlockData(change.after, false) }
                     return
                 }
                 check(expireContainers) { "container_unavailable" }
@@ -840,14 +867,16 @@ internal class RegenEngine(
                         containers++
                     }
                 } else if (undo) {
-                    ContainerEdits.restore(block, change.after, originals[index])
+                    checkNotNull(history).edit(block, change) { ContainerEdits.restore(block, change.after, originals[index]) }
                 } else {
                     val original = ContainerEdits.capture(block)
                     if (original != null) {
                         check(ContainerEdits.fingerprint(original).contentEquals(inventories[index])) { "changed_during_work" }
                         originals[index] = original
                     }
-                    ContainerEdits.replace(block, change.after, original, plugin.server.minecraftVersion)
+                    checkNotNull(history).edit(block, change, original) {
+                        ContainerEdits.replace(block, change.after, original, plugin.server.minecraftVersion)
+                    }
                 }
             } else {
                 val change = diff.biomes[index - diff.blocks.size].direction(undo)

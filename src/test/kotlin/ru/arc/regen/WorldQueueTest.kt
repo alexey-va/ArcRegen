@@ -23,6 +23,23 @@ import java.util.logging.Logger
 import kotlin.io.path.createTempDirectory
 
 class WorldQueueTest : FunSpec({
+    test("CoreProtect pressure waits without advancing or losing the confirmed queue") {
+        withQueue {
+            store.write(legacy.copy(running = true))
+            session {
+                every { engine.writeBlocker } returns HISTORY_BUSY
+                repeat(5) { tick() }
+                status().contains("ожидание CoreProtect") shouldBe true
+                issued shouldBe emptyList()
+                saved().running shouldBe true
+                every { engine.writeBlocker } returns null
+                tick()
+                issued shouldBe listOf(0)
+                complete(QueueResult.CHANGED)
+            }
+        }
+    }
+
     test("adaptive jobs respect the busy engine, checkpoint and manual pause without changing a saved pass") {
         withQueue {
             store.write(legacy.copy(running = true))
@@ -373,6 +390,7 @@ private class QueueFixture(target: UUID, reference: UUID) {
     val issued = mutableListOf<Int>()
     private lateinit var completion: (QueueResult) -> Unit
     val engine = mockk<RegenEngine>(relaxed = true) {
+        every { writeBlocker } returns null
         every { queued(any(), any(), any()) } answers {
             issued.add(secondArg())
             completion = thirdArg()

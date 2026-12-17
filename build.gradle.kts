@@ -4,11 +4,12 @@ plugins {
 }
 
 group = "ru.ruscrafting"
-version = "0.6.6"
+version = "0.6.7"
 description = "Regenerate inactive wilderness chunks using the original terrain generator"
 
 repositories {
     mavenCentral()
+    maven("https://maven.playpro.com/") { content { includeGroup("net.coreprotect") } }
     maven("https://repo.rus-crafting.ru/grocermc/") { content { includeGroup("ru.ruscrafting.arc") } }
     maven("https://repo.papermc.io/repository/maven-public/")
     maven("https://jitpack.io") { content { includeGroup("com.github.angeschossen") } }
@@ -28,6 +29,8 @@ dependencies {
     compileOnly("com.github.angeschossen:LandsAPI:7.25.4")
     compileOnly("com.sk89q.worldguard:worldguard-bukkit:7.0.16")
     compileOnly("com.sk89q.worldedit:worldedit-bukkit:7.3.18")
+    compileOnly("net.coreprotect:coreprotect:23.2")
+    testImplementation("net.coreprotect:coreprotect:23.2")
     testImplementation("io.kotest:kotest-runner-junit5:6.0.7")
     testImplementation("io.kotest:kotest-assertions-core:6.0.7")
     testImplementation("com.github.angeschossen:LandsAPI:7.25.4")

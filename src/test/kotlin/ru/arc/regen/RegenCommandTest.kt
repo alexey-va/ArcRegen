@@ -121,6 +121,9 @@ class RegenCommandTest : FunSpec({
         playerSuggestions(arrayOf("radius", "2", "--"), true) shouldBe listOf("--force")
         playerSuggestions(arrayOf("r", "16", ""), true) shouldBe emptyList<String>()
         playerSuggestions(arrayOf("sta"), true) shouldBe listOf("status")
+        playerSuggestions(arrayOf("deb"), false) shouldBe listOf("debug")
+        suggestions(arrayOf("deb"), true) shouldBe listOf("debug")
+        playerSuggestions(arrayOf("debug", ""), true) shouldBe emptyList()
         playerSuggestions(arrayOf("ca"), true) shouldBe listOf("cancel")
         playerSuggestions(arrayOf("pre"), true) shouldBe emptyList<String>()
     }

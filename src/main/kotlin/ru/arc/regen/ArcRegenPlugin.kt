@@ -60,7 +60,11 @@ class ArcRegenPlugin : JavaPlugin() {
             val settings = state.settings
             activity = state
             lifecycle.registerHealth("regeneration") {
-                RuntimeHealthContribution(state = if (state.ready) RuntimeHealthState.UP else RuntimeHealthState.STARTING)
+                RuntimeHealthContribution(state = when {
+                    !state.ready -> RuntimeHealthState.STARTING
+                    !state.engine.historyHealthy -> RuntimeHealthState.DEGRADED
+                    else -> RuntimeHealthState.UP
+                })
             }
             lifecycle.reportHealthEvery(1200L)
             val command = checkNotNull(getCommand("arcregen"))
@@ -82,6 +86,14 @@ class ArcRegenPlugin : JavaPlugin() {
                     } else sender.sendMessage(rendered)
                 }
                 try {
+                    if (args.firstOrNull().equals("debug", ignoreCase = true)) {
+                        check(sender is ConsoleCommandSender || sender is RemoteConsoleCommandSender ||
+                            sender is Player && !settings.consoleOnly && sender.mayRestore(false)) { "Нет доступа" }
+                        require(args.size == 1) { "/arcregen debug" }
+                        reply("${pluginMeta.version}, запись доступна=${state.ready && state.engine.writeBlocker == null}, ${state.engine.debug()}")
+                        if (state.ready && state.worldQueue.holdsAutomatic) reply(state.worldQueue.status())
+                        return@setExecutor true
+                    }
                     check(state.ready && activity === state) { "Дождитесь загрузки ArcRegen" }
                     handle(sender, label, args, settings, state, ::reply)
                 } catch (failure: Exception) {
@@ -209,6 +221,7 @@ class ArcRegenPlugin : JavaPlugin() {
                 reply("/arcregen apply <код> --force")
                 reply("/arcregen apply <код> — применить план")
                 reply("/arcregen status или /arcregen cancel")
+                reply("/arcregen debug — состояние записи в CoreProtect")
                 reply("/arcregen check <мир> <X> <Z> — по блоку")
                 reply("/arcregen queue status — очередь восстановления")
             }
