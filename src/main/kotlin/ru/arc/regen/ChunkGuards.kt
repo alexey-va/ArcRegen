@@ -230,6 +230,7 @@ private class OptionalClaimGuard(
 }
 
 internal interface LandsClaimHealth {
+    fun loaded(): Boolean
     fun readable(world: LandWorld): Boolean
     fun locked(world: LandWorld, x: Int, z: Int): Boolean
 }
@@ -240,7 +241,7 @@ internal class LandsClaims(
     private val health: LandsClaimHealth?,
 ) : ClaimGuard {
     constructor(plugin: Plugin, provider: Plugin = requireNotNull(plugin.server.pluginManager.getPlugin("Lands"))) :
-        this(LandsIntegration.of(plugin), provider, if (provider.pluginMeta.version == "8.9.6") Lands896Health(provider) else null)
+        this(LandsIntegration.of(plugin), provider, landsDataGetter(provider.pluginMeta.version)?.let { LandsRuntimeHealth(provider, it) })
 
     private val ready = AtomicBoolean()
 
@@ -249,33 +250,37 @@ internal class LandsClaims(
     }
 
     fun isClaimed(world: World, x: Int, z: Int): Boolean? {
-        if (!available(required = false)) return null
-        val landWorld = lands.getWorld(world) ?: return null
-        if (!readable(world, landWorld) || health?.locked(landWorld, x, z) == true) return null
+        val landWorld = checkedChunk(world, x, z) ?: return null
         return landWorld.getLandByUnloadedChunk(x, z) != null
+    }
+
+    private fun checkedChunk(world: World, x: Int, z: Int): LandWorld? {
+        val checks = available() ?: return null
+        val current = lands.getWorld(world) ?: return null
+        return current.takeIf { it.world === world && checks.readable(it) && !checks.locked(it, x, z) }
     }
 
     // Rental signs can be registered externally without PDC or a special component.
     // In a claimed chunk a missing loaded container cannot attest that a sign is ordinary.
     override fun serviceSign(sign: Sign): Boolean {
-        val landWorld = lands.getWorld(sign.world) ?: return true
         val x = sign.x shr 4
         val z = sign.z shr 4
+        val landWorld = checkedChunk(sign.world, x, z) ?: return true
         val container = landWorld.getContainer(x, z) ?: return landWorld.getLandByUnloadedChunk(x, z) != null
         return container.getLandBlock(null, sign.x, sign.y, sign.z) != null
     }
 
     override fun status(world: World, x: Int, z: Int, radius: Int, required: Boolean, withFingerprint: Boolean): ClaimStatus {
-        if (!available(required || withFingerprint)) return ClaimStatus(rejection = "lands_unavailable")
+        val checks = available() ?: return ClaimStatus(rejection = "lands_unavailable")
         val landWorld = lands.getWorld(world) ?: return ClaimStatus(rejection = if (required) "lands_unavailable" else null)
-        if (!readable(world, landWorld)) return ClaimStatus(rejection = "lands_unavailable")
+        if (landWorld.world !== world || !checks.readable(landWorld)) return ClaimStatus(rejection = "lands_unavailable")
         var claimed = false
         var digest: MessageDigest? = null
         for (dx in -radius..radius) {
             for (dz in -radius..radius) {
                 val chunkX = x + dx
                 val chunkZ = z + dz
-                if (health?.locked(landWorld, chunkX, chunkZ) == true) {
+                if (checks.locked(landWorld, chunkX, chunkZ)) {
                     return ClaimStatus(rejection = "lands_unavailable", lands = claimed)
                 }
                 if (claimed && !withFingerprint) continue
@@ -291,36 +296,40 @@ internal class LandsClaims(
         return ClaimStatus(lands = claimed, fingerprint = digest?.fingerprint().orEmpty())
     }
 
-    // Lands 8.9.6 calls onLoad once the singleton exists. The normal block listeners
-    // come later, after its synchronous startup data load.
-    private fun available(required: Boolean): Boolean = ready.get() && provider.isEnabled &&
-        (!required || health != null) &&
-        BlockBreakEvent.getHandlerList().registeredListeners.any { it.plugin === provider } &&
-        BlockPlaceEvent.getHandlerList().registeredListeners.any { it.plugin === provider }
+    // Both versions can call onLoad before the synchronous startup data load.
+    // Check global health before treating a missing optional world as unmanaged.
+    private fun available(): LandsClaimHealth? = health?.takeIf { checks ->
+        ready.get() && provider.isEnabled &&
+            BlockBreakEvent.getHandlerList().registeredListeners.any { it.plugin === provider } &&
+            BlockPlaceEvent.getHandlerList().registeredListeners.any { it.plugin === provider } &&
+            checks.loaded()
+    }
+}
 
-    private fun readable(world: World, landWorld: LandWorld): Boolean =
-        landWorld.world === world && health?.readable(landWorld) != false
+internal fun landsDataGetter(version: String): String? = when (version) {
+    "8.9.6" -> "igzHW"
+    "9.4.0" -> "ztTjN"
+    else -> null
 }
 
 /**
- * Lands 8.9.6 can hold a registered world whose claim data failed to load.
+ * Lands can hold a registered world whose claim data failed to load.
  * The typed API also reports locked chunks as unclaimed. The exact runtime
  * getters expose Lands' own global failure, world failure and chunk lock states.
- * Required mode permits only the reviewed version until its successor is verified.
  */
-private class Lands896Health(private val provider: Plugin) : LandsClaimHealth {
+private class LandsRuntimeHealth(private val provider: Plugin, dataGetter: String) : LandsClaimHealth {
     private val lookup = MethodHandles.publicLookup()
     private val pluginType = vendorClass("me.angeschossen.lands.Lands").also { check(it === provider.javaClass) }
     private val dataType = vendorClass("me.angeschossen.lands.Dgduf.RLHXh")
     private val worldType = vendorClass("me.angeschossen.lands.Dgduf.RLHXh.ztTjN.UhzX.ztTjN")
-    private val getData = getter(pluginType, "igzHW", dataType)
+    private val getData = getter(pluginType, dataGetter, dataType)
     private val loadFailed = getter(dataType, "wybtH", Boolean::class.java)
     private val worldFailed = getter(worldType, "JHesM", Boolean::class.java)
     private val chunkLocked = getter(worldType, "HXvGq", Boolean::class.java, Int::class.java, Int::class.java)
 
-    override fun readable(world: LandWorld): Boolean =
-        worldType.isInstance(world) && loadFailed.invoke(getData.invoke(provider)) == false &&
-            worldFailed.invoke(world) == false
+    override fun loaded(): Boolean = loadFailed.invoke(getData.invoke(provider)) == false
+
+    override fun readable(world: LandWorld): Boolean = worldType.isInstance(world) && worldFailed.invoke(world) == false
 
     override fun locked(world: LandWorld, x: Int, z: Int): Boolean = chunkLocked.invoke(world, x, z) != false
 

@@ -97,6 +97,12 @@ class ChunkGuardsTest : FunSpec({
         }
     }
 
+    test("only the two reviewed builds select their exact Lands data getter") {
+        landsDataGetter("8.9.6") shouldBe "igzHW"
+        landsDataGetter("9.4.0") shouldBe "ztTjN"
+        for (version in listOf("", "8.9.7", "9.4", "9.4.0-dev", "9.4.1")) landsDataGetter(version) shouldBe null
+    }
+
     test("mandatory Lands distinguishes wilderness from an incomplete or stale claim index") {
         guardScenario { paper, _, target, _ ->
             val provider = paper.createSimplePlugin("Lands")
@@ -109,6 +115,7 @@ class ChunkGuardsTest : FunSpec({
                 every { getLandByUnloadedChunk(any(), any()) } returns null
             }
             val health = mockk<LandsClaimHealth> {
+                every { loaded() } returns true
                 every { readable(landWorld) } returns true
                 every { locked(landWorld, any(), any()) } returns false
             }
@@ -126,9 +133,14 @@ class ChunkGuardsTest : FunSpec({
             every { integration.getWorld(target) } returns null
             normal() shouldBe "lands_unavailable"
             normal(required = false) shouldBe null
+            every { health.loaded() } returns false
+            normal(required = false) shouldBe "lands_unavailable"
+            lands.isClaimed(target, x, z) shouldBe null
+            every { health.loaded() } returns true
 
             every { integration.getWorld(target) } returns landWorld
             normal() shouldBe null
+            lands.isClaimed(target, x, z) shouldBe false
             val rental = mockk<Sign> {
                 every { world } returns target
                 every { this@mockk.x } returns -260
@@ -146,10 +158,12 @@ class ChunkGuardsTest : FunSpec({
             every { landWorld.world } returns target
             every { health.readable(landWorld) } returns false
             normal() shouldBe "lands_unavailable"
+            lands.serviceSign(rental) shouldBe true
             every { health.readable(landWorld) } returns true
             every { health.locked(landWorld, x, z) } returns true
             normal() shouldBe "lands_unavailable"
             lands.isClaimed(target, x, z) shouldBe null
+            lands.serviceSign(rental) shouldBe true
             every { health.locked(landWorld, x, z) } returns false
 
             every { landWorld.getLandByUnloadedChunk(x + 1, z - 1) } returns mockk<Land>()
@@ -157,6 +171,7 @@ class ChunkGuardsTest : FunSpec({
             normal(radius = 1) shouldBe "lands_claim"
             every { landWorld.getLandByUnloadedChunk(x, z) } returns mockk<Land>()
             normal() shouldBe "lands_claim"
+            lands.isClaimed(target, x, z) shouldBe true
             HandlerList.unregisterAll(hooks)
             normal() shouldBe "lands_unavailable"
         }
@@ -179,6 +194,7 @@ class ChunkGuardsTest : FunSpec({
                 every { getWorld(target) } returns landWorld
             }
             val health = mockk<LandsClaimHealth> {
+                every { loaded() } returns true
                 every { readable(landWorld) } returns true
                 every { locked(landWorld, any(), any()) } returns false
             }
@@ -204,8 +220,11 @@ class ChunkGuardsTest : FunSpec({
             lands.status(target, x, z, 2, true, false).blockingReason() shouldBe "lands_unavailable"
 
             val uncheckedVersion = LandsClaims(integration, provider, null)
-            uncheckedVersion.status(target, x, z, 2, false, false).blockingReason() shouldBe "lands_claim"
+            uncheckedVersion.status(target, x, z, 2, false, false).blockingReason() shouldBe "lands_unavailable"
             uncheckedVersion.status(target, x, z, 2, false, true).rejection shouldBe "lands_unavailable"
+            uncheckedVersion.isClaimed(target, x, z) shouldBe null
+            index.clear()
+            uncheckedVersion.status(target, x, z, 0, false, false).blockingReason() shouldBe "lands_unavailable"
         }
     }
 
