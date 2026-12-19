@@ -205,17 +205,23 @@ internal fun preservedTiles(
 internal class BlockProviders(private val server: Server, required: Set<String>) {
     private var expected = required
 
-    fun names(): Set<String> {
-        if ("ArcCivs" !in expected && server.pluginManager.getPlugin("ArcCivs") != null) {
-            expected = expected + "ArcCivs"
-        }
-        return expected
+    private fun detected() =
+        if ("ArcCivs" !in expected && server.pluginManager.getPlugin("ArcCivs") != null) expected + "ArcCivs" else expected
+
+    fun names(): Set<String> = detected().also { expected = it }
+
+    // Only the enforcement path latches newly discovered providers.
+    fun debug(): String {
+        val current = detected()
+        return "защиты блоков=${current.take(8)}, готовы=${available(current)}, omitted=${(current.size - 8).coerceAtLeast(0)}"
     }
 
-    fun ready(): Boolean = protectionRead(false) {
-        if (names().isEmpty()) return true
+    fun ready(): Boolean = protectionRead(false) { available(names()) }
+
+    private fun available(required: Set<String>): Boolean {
+        if (required.isEmpty()) return true
         val services = server.servicesManager.getRegistrations(ArcBlockProtectionService::class.java)
-        expected.all { name ->
+        return required.all { name ->
             val current = server.pluginManager.getPlugin(name)
             current != null && current.isEnabled && services.any { it.plugin === current }
         }

@@ -125,10 +125,17 @@ internal class RegenEngine(
         return pending.get(owner)?.let { "Ваша проверка — ${it.overview}" } ?: "Последнее задание — $last"
     }
 
+    fun progress() = active?.progress()
+
     fun debug() = (history?.status() ?: "CoreProtect=false") +
-        ", защиты блоков=${blockProviders.names()}, готовы=${providersReady()}" +
-        ", FAWE=${fawe?.isEnabled == true}, задание=${active?.progress() ?: "нет"}" +
-        (writeBlocker?.let { ". $it" } ?: "")
+        ", ${blockProviders.debug()}, FAWE=${fawe?.isEnabled == true}, задание=${progress() ?: "нет"}" +
+        " stage=${active?.current?.stage() ?: if (active == null) "idle" else "between_chunks"}" +
+        " manualWaiting=${waiting != null} preloads=${preloads.size} tickBudgetNs=$budgetNanos" +
+        " historyBlocker=" + when (writeBlocker) {
+            null -> "none"
+            HISTORY_BUSY -> "busy"
+            else -> "unavailable"
+        }
 
     fun playerStatus(owner: String, background: String?, reply: (String) -> Unit) {
         val batch = active
@@ -585,6 +592,17 @@ internal class RegenEngine(
         private var verified = 0
         private var checkedTick: Int? = null
         private var actorBounds: BoundingBox? = null
+
+        fun stage() = when {
+            stopped != null -> "rollback"
+            interrupted -> "interrupted"
+            destination == null -> "load_target"
+            comparing == null -> "snapshot"
+            result == null -> "compare"
+            referenceTiles?.isDone == false -> "reference_tiles"
+            verified < checkNotNull(result).size -> "verify"
+            else -> "write"
+        }
 
         private fun refreshActorBounds() {
             actorBounds = batch.ignoredPlayer?.let { Bukkit.getPlayer(it) }?.takeIf { it.world === target }?.boundingBox

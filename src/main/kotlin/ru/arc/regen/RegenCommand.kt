@@ -29,7 +29,7 @@ internal val queueEntityFlags by lazy {
 internal fun suggestions(args: Array<out String>, canForce: Boolean): List<String> {
     val part = args.lastOrNull().orEmpty()
     val choices = when {
-        args.size <= 1 -> listOf("r", "radius", "check", "preview", "area", "region", "apply", "status", "debug", "cancel", "queue", "reload", "help")
+        args.size <= 1 -> listOf("r", "radius", "check", "preview", "area", "region", "apply", "status", "admin", "debug", "cancel", "queue", "reload", "help")
         args[0] == "queue" && args.size == 2 -> listOf("status", "fill", "pause", "resume")
         args.size >= 5 && args[0] == "queue" && args[1] == "resume" -> when {
             args.size == 5 -> queueEntityFlags.keys + CLAIMS_ONLY
@@ -63,7 +63,7 @@ internal fun playerSuggestions(args: Array<out String>, canForce: Boolean): List
     val choices = when {
         args.size <= 1 && part.isEmpty() -> listOf("0", "1", "2") + force
         args.size <= 1 -> radiusArguments + force +
-            radiusNames + listOf("status", "debug", "cancel")
+            radiusNames + listOf("status", "admin", "cancel")
         args.size == 2 && name in radiusNames -> radiusArguments
         args.size == 2 && args[0].isPlayerRadius() -> force
         args.size == 3 && name in radiusNames && args[1].isPlayerRadius() -> force

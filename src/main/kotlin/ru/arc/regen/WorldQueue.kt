@@ -33,11 +33,13 @@ internal class WorldQueue(
     private var allowedEntities = emptySet<EntityType>()
     private var claimsOnly = false
     private var waitingForPlayer = false
+    private var waitingForApproval = false
     private var write: CompletableFuture<QueuePlan>? = null
     private val writing get() = write != null
     private var dirty = false
     private var closed = false
-    private var fault: String? = null
+    private data class QueueFault(val stage: String, val detail: String)
+    private var fault: QueueFault? = null
     private var speed = settings.queueSpeed()
     private var pace = QueuePace(speed.interval, speed.adaptive)
     private var untilPoll = pace.pollTicks
@@ -83,13 +85,13 @@ internal class WorldQueue(
             try {
                 resumeTarget(saved)
             } catch (error: Exception) {
-                failed(error)
+                failed("resume", error)
                 checkpoint()
             }
         } else if (settings.managedVanilla && saved.remaining > 0) {
             val rule = settings.rules.single()
             if (!saved.matches(findWorld(rule.target)?.uid, findWorld(rule.reference)?.uid, guardKey())) {
-                fault = "Изменились мир, эталон, версия или защиты. Нужна новая проверка через queue rebuild"
+                fault = QueueFault("binding", "Изменились мир, эталон, версия или защиты. Нужна новая проверка через queue rebuild")
             }
         }
         plugin.logger.info(status())
@@ -129,11 +131,47 @@ internal class WorldQueue(
         return "Фоновая очередь" + (phase?.let { " · $it" } ?: "") + " · $progress"
     }
 
+    fun summary(): String? {
+        if (!settings.managedVanilla) return null
+        if (fault != null) return "Очередь остановлена из-за ошибки"
+        if (filling) return "Идёт поиск чанков"
+        val p = plan?.takeIf { it.remaining > 0 } ?: return null
+        return if (running) "В очереди чанков — ${p.remaining} из ${p.total}"
+            else "Очередь на паузе · осталось ${p.remaining} чанков"
+    }
+
+    // Never call status() here. It prunes confirmations, traverses queue masks and includes the resume ID.
+    fun debug(): String {
+        val p = plan
+        val stage = when {
+            !settings.managedVanilla -> "disabled"
+            fault != null -> "failed"
+            filling -> "scanning"
+            writing -> "saving"
+            p == null -> "empty"
+            p.remaining == 0 -> "complete"
+            !running -> if (engine.queueBusy) "stopping" else "paused"
+            engine.manualBusy -> "manual"
+            waitingForPlayer -> "player"
+            waitingForApproval -> "confirmation"
+            engine.writeBlocker != null -> "history"
+            pace.multiplier == 0 -> "load"
+            else -> "running"
+        }
+        val progress = when {
+            filling -> "inspected=${filter?.inspected ?: 0}"
+            p == null -> "plan=none"
+            else -> "remaining=${p.remaining}/${p.total} changed=${p.changed} unchanged=${p.unchanged} skipped=${p.skipped}"
+        }
+        return "queue=$stage $progress failureStage=${fault?.stage ?: "none"} dirty=$dirty claimsOnly=$claimsOnly intervalTicks=${speed.interval} " +
+            "adaptive=${speed.adaptive} multiplier=${pace.multiplier} nextPollTicks=${if (running) untilPoll else "none"}"
+    }
+
     fun status(): String {
         if (filling) return "Очередь · заполнение, проверено=${filter?.inspected ?: 0}, запись выключена"
-        val p = plan ?: return "Очередь пуста" + (fault?.let { " · $it" } ?: "")
+        val p = plan ?: return "Очередь пуста" + (fault?.let { " · ${it.detail}" } ?: "")
         val phase = when {
-            fault != null -> "ошибка · пауза ($fault)"
+            fault != null -> "ошибка · пауза (${fault?.detail})"
             p.remaining == 0 -> "завершена"
             running && engine.manualBusy -> "уступает ручному заданию"
             running && waitingForPlayer -> "ожидание выхода игрока из чанка"
@@ -197,6 +235,7 @@ internal class WorldQueue(
             allowedEntities = emptySet()
             claimsOnly = false
             waitingForPlayer = false
+            waitingForApproval = false
             plan = current.copy(running = false)
             dirty = true
         }
@@ -285,15 +324,15 @@ internal class WorldQueue(
                 if (error == null) {
                     plan = saved
                     recoveryHead = null
-                } else failed(error)
+                } else failed("scan", error)
                 reply(status())
             }
         }
     }
 
-    private fun failed(error: Throwable) {
+    private fun failed(stage: String, error: Throwable) {
         stop()
-        fault = (error.cause ?: error).message ?: "сбой"
+        fault = QueueFault(stage, (error.cause ?: error).message ?: "сбой")
         plugin.logger.log(Level.WARNING, "Очередь приостановлена", error)
     }
 
@@ -310,7 +349,9 @@ internal class WorldQueue(
             if (speed.adaptive && engine.queueBusy) engine.pumpQueue()
             // The pump can finish or pause a job synchronously and replace the saved plan.
             val p = plan?.takeIf { it.running } ?: return
-            val available = !writing && !engine.busy && !waitingForConfirmation(p) && engine.writeBlocker == null
+            val idle = !writing && !engine.busy
+            waitingForApproval = idle && waitingForConfirmation(p)
+            val available = idle && !waitingForApproval && engine.writeBlocker == null
             if (!pace.allow(plugin.server.averageTickTime, plugin.server.tps[0], available)) return
             check(p.guardKey == guardKey()) { "Изменились защиты очереди" }
             check(activity.covers(p.target, p.created)) { "История действий после сканирования неполная" }
@@ -341,7 +382,7 @@ internal class WorldQueue(
                     (next.total - next.remaining) % 32 == 0) checkpoint()
             }
         } catch (error: Exception) {
-            failed(error)
+            failed("dispatch", error)
             checkpoint()
         }
     }
@@ -361,7 +402,7 @@ internal class WorldQueue(
                 if (closed) return@runSync
                 write = null
                 if (failure != null) {
-                    failed(failure)
+                    failed("checkpoint", failure)
                     // One attempt to revoke a previous running snapshot. Never loop on a disk fault.
                     if (current.running) checkpoint()
                 } else {

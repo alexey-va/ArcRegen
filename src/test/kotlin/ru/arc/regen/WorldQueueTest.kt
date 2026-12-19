@@ -562,9 +562,15 @@ class WorldQueueTest : FunSpec({
                 complete(QueueResult.CHANGED)
                 tick()
                 playerStatus()!!.contains("ждёт подтверждения участка") shouldBe true
+                val snapshot = debug()
+                snapshot.contains("queue=confirmation remaining=2/3") shouldBe true
+                summary() shouldBe "В очереди чанков — 2 из 3"
+                snapshot.contains("id=") shouldBe false
+                debug() shouldBe snapshot
                 issued shouldBe listOf(0)
                 every { engine.manualPending } returns false
                 tick()
+                debug().contains("queue=running") shouldBe true
                 issued shouldBe listOf(0, 1)
                 complete(QueueResult.CHANGED)
             }
@@ -589,6 +595,10 @@ class WorldQueueTest : FunSpec({
                 tick()
                 flush()
                 status().contains("Изменились защиты") shouldBe true
+                debug().contains("queue=failed") shouldBe true
+                debug().contains("failureStage=dispatch") shouldBe true
+                summary() shouldBe "Очередь остановлена из-за ошибки"
+                debug().contains("Изменились защиты") shouldBe false
             }
             saved() shouldBe legacy
             issued shouldBe emptyList()

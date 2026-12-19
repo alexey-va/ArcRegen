@@ -1,7 +1,5 @@
 package ru.arc.regen
 
-import net.kyori.adventure.text.event.ClickEvent
-import net.kyori.adventure.text.format.NamedTextColor
 import org.bukkit.Bukkit
 import org.bukkit.command.CommandSender
 import org.bukkit.command.ConsoleCommandSender
@@ -18,8 +16,6 @@ import ru.arc.observability.RuntimeHealthContribution
 import ru.arc.observability.RuntimeHealthState
 import ru.arc.paper.runtime.PaperPluginHotload
 import ru.arc.paper.runtime.PaperPluginRuntime
-import ru.arc.text.LocaleCatalog
-import ru.arc.text.LocalizedMiniMessage
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 import java.util.logging.Level
@@ -29,14 +25,6 @@ class ArcRegenPlugin : JavaPlugin() {
     private var activity: RegenActivity? = null
     private var drain: CompletableFuture<*> = CompletableFuture.completedFuture(Unit)
     private val hotload = PaperPluginHotload(this, ::stopRuntime)
-    private val messages = LocalizedMiniMessage(mapOf("ru" to object : LocaleCatalog {
-        override fun scalar(path: String) = when (path) {
-            "prefix" -> ""
-            "result" -> "<aqua>ArcRegen</aqua> <gray><detail></gray>"
-            else -> null
-        }
-        override fun lines(path: String): List<String>? = null
-    }), { "ru" })
 
     override fun onEnable() {
         check(drain.isDone && !drain.isCompletedExceptionally) { "Previous ArcRegen session has not drained" }
@@ -67,40 +55,13 @@ class ArcRegenPlugin : JavaPlugin() {
                 })
             }
             lifecycle.reportHealthEvery(1200L)
-            val command = checkNotNull(getCommand("arcregen"))
-            command.setTabCompleter { sender, _, _, args ->
-                if (sender is Player && (settings.consoleOnly || !sender.mayRestore(false))) emptyList()
-                else if (sender is Player) playerSuggestions(args, sender.mayRestore(true))
-                else suggestions(args, true)
+            val commands = RegenCommands(pluginMeta.version, state, logger) { sender, label, args, reply ->
+                check(state.ready && activity === state) { "Дождитесь загрузки ArcRegen" }
+                handle(sender, label, args, configured, state, reply)
             }
-            command.setExecutor { sender, _, label, args ->
-                fun reply(message: String) {
-                    val rendered = messages.render("result", null, mapOf("detail" to messages.literal(message)))
-                    if (sender is Player && CONFIRM_COMMAND.matches(message)) {
-                        sender.sendMessage(rendered.clickEvent(ClickEvent.suggestCommand(message)))
-                    } else if (sender is Player && message.startsWith("Опасно!")) {
-                        val warning = net.kyori.adventure.text.Component.text(message, NamedTextColor.RED)
-                        val suggested = message.substringAfterLast("Повторите ", "")
-                        sender.sendMessage(if (suggested.startsWith("/") && suggested.endsWith(" --force"))
-                            warning.clickEvent(ClickEvent.suggestCommand(suggested)) else warning)
-                    } else sender.sendMessage(rendered)
-                }
-                try {
-                    if (args.firstOrNull().equals("debug", ignoreCase = true)) {
-                        check(sender is ConsoleCommandSender || sender is RemoteConsoleCommandSender ||
-                            sender is Player && !settings.consoleOnly && sender.mayRestore(false)) { "Нет доступа" }
-                        require(args.size == 1) { "/arcregen debug" }
-                        reply("${pluginMeta.version}, запись доступна=${state.ready && state.engine.writeBlocker == null}, ${state.engine.debug()}")
-                        if (state.ready && state.worldQueue.holdsAutomatic) reply(state.worldQueue.status())
-                        return@setExecutor true
-                    }
-                    check(state.ready && activity === state) { "Дождитесь загрузки ArcRegen" }
-                    handle(sender, label, args, configured, state, ::reply)
-                } catch (failure: Exception) {
-                    if (failure.cause != null) logger.log(Level.WARNING, "Command failed", failure)
-                    reply(failure.message ?: "Не удалось выполнить команду")
-                }
-                true
+            checkNotNull(getCommand("arcregen")).apply {
+                setExecutor(commands)
+                tabCompleter = commands
             }
             state.start({ lifecycle.ready("worlds" to settings.rules.size) }, { fail(lifecycle, it) })
         } catch (failure: Throwable) {
@@ -220,6 +181,7 @@ class ArcRegenPlugin : JavaPlugin() {
             }
             else -> {
                 if (sender is Player) {
+                    reply("/arcregen admin — сводка восстановления")
                     reply(if (sender.mayRestore(true)) "/regen [радиус] · с обходом — повторите с --force"
                         else "/regen [радиус] · от 0 до 15 чанков")
                     return
@@ -229,7 +191,10 @@ class ArcRegenPlugin : JavaPlugin() {
                 reply("/arcregen apply <код> --force")
                 reply("/arcregen apply <код> — применить план")
                 reply("/arcregen status или /arcregen cancel")
-                reply("/arcregen debug — состояние записи в CoreProtect")
+                if (sender.localConsole()) {
+                    reply("/arcregen admin — сводка восстановления")
+                    reply("/arcregen debug — состояние записи в CoreProtect")
+                }
                 reply("/arcregen check <мир> <X> <Z> — по блоку")
                 reply("/arcregen queue status — очередь восстановления")
                 reply("/arcregen queue resume <мир> <номер> $CLAIMS_ONLY — только отложенные, с защитой приватов и буфера")
