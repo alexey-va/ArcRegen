@@ -426,6 +426,39 @@ class ChunkGuardsTest : FunSpec({
         }
     }
 
+    test("ArcCivs is optional until detected and only its current protection service can satisfy it") {
+        guardScenario { paper, _, world, guards ->
+            val providers = BlockProviders(paper.server, emptySet())
+            providers.names() shouldBe emptySet<String>()
+            providers.ready() shouldBe true
+            BlockProviders(paper.server, setOf("Other")).ready() shouldBe false
+            val other = paper.createSimplePlugin("Other")
+            val service = ArcBlockProtectionService { _, _, _, _ -> false }
+            val api = ArcBlockProtectionService::class.java
+            val services = paper.server.servicesManager
+            services.register(api, service, other, ServicePriority.High)
+            BlockProviders(paper.server, setOf("Other")).ready() shouldBe true
+            val civs = paper.createSimplePlugin("ArcCivs")
+            providers.names() shouldBe setOf("ArcCivs")
+            providers.ready() shouldBe false
+            val protection = ArcBlockProtectionService { _, x, _, _ ->
+                if (x == 8) error("service unavailable")
+                x == 7
+            }
+            services.register(api, protection, civs, ServicePriority.Low)
+            providers.ready() shouldBe true
+            guards.isProtected(world, 6, 0, 0) shouldBe false
+            guards.isProtected(world, 7, 0, 0) shouldBe true
+            guards.isProtected(world, 8, 0, 0) shouldBe true
+            services.unregister(api, protection)
+            providers.ready() shouldBe false
+            services.register(api, protection, civs, ServicePriority.Low)
+            providers.ready() shouldBe true
+            paper.server.pluginManager.disablePlugin(civs)
+            providers.ready() shouldBe false
+        }
+    }
+
     test("block protection reads all current registrations at exact coordinates") {
         guardScenario { paper, _, world, guards ->
             val owner = paper.createSimplePlugin("AreaOwner")

@@ -176,7 +176,7 @@ internal class WorldQueue(
     private fun guardKey(): Long {
         val manager = plugin.server.pluginManager
         return queueGuardKey(settings, manager.isPluginEnabled("Lands"), manager.isPluginEnabled("WorldGuard"),
-            plugin.server.minecraftVersion)
+            plugin.server.minecraftVersion, engine.blockProviders.names())
     }
 
     private fun resumeTarget(p: QueuePlan): World {
@@ -386,9 +386,12 @@ internal class WorldQueue(
     }
 }
 
-internal fun queueGuardKey(settings: RegenSettings, lands: Boolean, worldGuard: Boolean, minecraftVersion: String): Long {
+internal fun queueGuardKey(
+    settings: RegenSettings, lands: Boolean, worldGuard: Boolean, minecraftVersion: String,
+    blockProviders: Set<String> = settings.blockProviders,
+): Long {
     val features = listOf(lands, worldGuard, settings.requireLands, settings.requireWorldGuard,
-        settings.claimRadius, settings.playerRadius, settings.blockProviders.sorted())
+        settings.claimRadius, settings.playerRadius, blockProviders.sorted())
     // Keep existing ARQ1/ARQ2 passes resumable only on the version that created them.
     val binding = if (minecraftVersion == "1.21.11") features.toString() else "$minecraftVersion $features"
     return ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(binding.encodeToByteArray())).long

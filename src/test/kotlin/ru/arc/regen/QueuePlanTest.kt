@@ -95,7 +95,9 @@ class QueuePlanTest : FunSpec({
                 every { server.minecraftVersion } returns "26.3"
                 every { server.pluginManager.isPluginEnabled(any<String>()) } returns false
             }
-            val engine = mockk<RegenEngine>(relaxed = true)
+            val engine = mockk<RegenEngine>(relaxed = true) {
+                every { blockProviders.names() } returns emptySet()
+            }
             val tasks = mockk<LifecycleTaskScope> { every { token() } returns mockk() }
             val queue = WorldQueue(plugin, tasks, settings, mockk(), engine)
             try {

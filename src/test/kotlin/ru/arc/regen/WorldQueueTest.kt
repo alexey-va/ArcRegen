@@ -24,6 +24,28 @@ import java.util.logging.Logger
 import kotlin.io.path.createTempDirectory
 
 class WorldQueueTest : FunSpec({
+    test("a queue filled with ArcCivs cannot resume without it and keeps its original bytes") {
+        withQueue {
+            val policy = settings.copy(blockProviders = setOf("ArcCivs"))
+            val old = legacy.advance(0, QueueResult.DEFERRED).copy(guardKey = queueGuardKey(policy, false, false, "1.21.11"))
+            store.write(old)
+            val bytes = Files.readAllBytes(store.path)
+            session {
+                holdsAutomatic shouldBe true
+                status().contains("queue rebuild") shouldBe true
+                shouldThrow<IllegalStateException> { resume() }
+                tick()
+                issued.isEmpty() shouldBe true
+            }
+            Files.readAllBytes(store.path).contentEquals(bytes) shouldBe true
+            every { engine.blockProviders.names() } returns setOf("ArcCivs")
+            session {
+                status().contains("queue rebuild") shouldBe false
+                issued.isEmpty() shouldBe true
+            }
+        }
+    }
+
     test("claims-only requires a confirmed retry and never expands the mask or survives a restart") {
         withQueue {
             val args = listOf("queue", "resume", "vanilla", legacy.id)
@@ -639,6 +661,7 @@ private class QueueFixture(target: UUID, reference: UUID) {
     private lateinit var completion: (QueueResult) -> Unit
     val engine = mockk<RegenEngine>(relaxed = true) {
         every { writeBlocker } returns null
+        every { blockProviders.names() } returns emptySet()
         every { queued(any(), any(), any(), any(), any(), any()) } answers {
             issued.add(secondArg())
             budgets.add(thirdArg<QueueSpeed>().tickNanos)

@@ -42,4 +42,5 @@ managed-vanilla: false
 # Fail closed when any required integration is absent or not ready.
 require-lands: false
 require-worldguard: false
+# ArcCivs is detected automatically. List only providers required even on servers without them.
 required-block-providers: []

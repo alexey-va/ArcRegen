@@ -10,6 +10,7 @@ import me.angeschossen.lands.api.land.LandWorld
 import org.bukkit.Bukkit
 import org.bukkit.Chunk
 import org.bukkit.Material
+import org.bukkit.Server
 import org.bukkit.World
 import org.bukkit.block.Container
 import org.bukkit.block.Sign
@@ -26,6 +27,7 @@ import org.bukkit.event.block.BlockBreakEvent
 import org.bukkit.event.block.BlockPlaceEvent
 import org.bukkit.plugin.Plugin
 import org.bukkit.plugin.java.JavaPlugin
+import ru.arc.paper.api.ArcBlockProtectionService
 import ru.arc.paper.protection.PaperBlockProtection
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
@@ -196,6 +198,27 @@ internal fun preservedTiles(
         }
         add(tileKey(state.x, state.y, state.z))
         if (state.type == Material.BELL) add(tileKey(state.x, state.y - 1, state.z))
+    }
+}
+
+/** A missing integration is optional. Losing one seen during this session must stop writes. */
+internal class BlockProviders(private val server: Server, required: Set<String>) {
+    private var expected = required
+
+    fun names(): Set<String> {
+        if ("ArcCivs" !in expected && server.pluginManager.getPlugin("ArcCivs") != null) {
+            expected = expected + "ArcCivs"
+        }
+        return expected
+    }
+
+    fun ready(): Boolean = protectionRead(false) {
+        if (names().isEmpty()) return true
+        val services = server.servicesManager.getRegistrations(ArcBlockProtectionService::class.java)
+        expected.all { name ->
+            val current = server.pluginManager.getPlugin(name)
+            current != null && current.isEnabled && services.any { it.plugin === current }
+        }
     }
 }
 

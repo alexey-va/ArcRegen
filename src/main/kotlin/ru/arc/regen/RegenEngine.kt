@@ -40,6 +40,7 @@ internal class RegenEngine(
     private val restored: (ChunkId) -> Unit,
 ) {
     private val guards = ChunkGuards(plugin)
+    val blockProviders = BlockProviders(plugin.server, settings.blockProviders)
     private val history = openHistory(plugin)
     val historyHealthy get() = history?.healthy == true
     val writeBlocker get() = when {
@@ -125,6 +126,7 @@ internal class RegenEngine(
     }
 
     fun debug() = (history?.status() ?: "CoreProtect=false") +
+        ", защиты блоков=${blockProviders.names()}, готовы=${providersReady()}" +
         ", FAWE=${fawe?.isEnabled == true}, задание=${active?.progress() ?: "нет"}" +
         (writeBlocker?.let { ". $it" } ?: "")
 
@@ -317,11 +319,7 @@ internal class RegenEngine(
             "радиус Lands=${settings.claimRadius}, защиты блоков — $providers, срок защиты — $activity. Остальные проверки выполняет preview."
     }
 
-    private fun providersReady(): Boolean {
-        if (settings.blockProviders.isEmpty()) return true
-        val services = plugin.server.servicesManager.getRegistrations(ArcBlockProtectionService::class.java)
-        return settings.blockProviders.all { name -> services.any { it.plugin.name == name && it.plugin.isEnabled } }
-    }
+    private fun providersReady() = blockProviders.ready()
 
     private inner class Batch(
         val selection: Selection, val owner: String?, val proof: Preview?, val reply: (String) -> Unit,
