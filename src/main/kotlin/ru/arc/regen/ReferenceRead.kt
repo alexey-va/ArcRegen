@@ -13,11 +13,12 @@ internal data class ReferenceRead(val snapshot: ChunkSnapshot, val preserved: Se
  * resume a tick later, so capture the immutable snapshot here, without ticking the clean world.
  */
 internal fun readReference(
-    world: World, x: Int, z: Int, force: Boolean, expireContainers: Boolean, current: () -> Boolean,
+    world: World, x: Int, z: Int, force: Boolean, expireContainers: Boolean,
+    useLoaded: Boolean = false, current: () -> Boolean,
 ): CompletableFuture<ReferenceRead> {
     val result = CompletableFuture<ReferenceRead>()
     val thread = Thread.currentThread()
-    world.getChunkAtAsync(x, z, true, Consumer<Chunk?> { chunk ->
+    val capture = Consumer<Chunk?> { chunk ->
         if (result.isDone) return@Consumer
         try {
             check(Thread.currentThread() === thread) { "off_thread" }
@@ -37,6 +38,8 @@ internal fun readReference(
         } catch (failure: Throwable) {
             result.completeExceptionally(failure)
         }
-    })
+    }
+    if (useLoaded && world.isChunkLoaded(x, z)) capture.accept(world.getChunkAt(x, z, false))
+    else world.getChunkAtAsync(x, z, true, capture)
     return result
 }

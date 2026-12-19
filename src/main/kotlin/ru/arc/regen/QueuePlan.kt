@@ -46,6 +46,14 @@ internal data class QueuePlan(
         return ChunkId(target, region.x * 32 + index % 32, region.z * 32 + index % 1024 / 32)
     }
 
+    /** A single read hint from the original mask. Never walk into a retry or advance the cursor. */
+    fun following(index: Int): ChunkId? {
+        if (index < cursor) return null
+        val region = index / 1024
+        val bit = regions[region].present.nextSetBit(index % 1024 + 1)
+        return if (bit < 0) null else chunk(region * 1024 + bit)
+    }
+
     fun advance(index: Int, result: QueueResult): QueuePlan {
         check(index == next())
         if (result == QueueResult.HALT) return this

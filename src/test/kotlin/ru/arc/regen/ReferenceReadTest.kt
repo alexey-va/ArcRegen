@@ -39,6 +39,25 @@ class ReferenceReadTest : FunSpec({
         verify(exactly = 2) { chunk.getChunkSnapshot(false, true, false) }
     }
 
+    test("a warm reference still requires live authorization and a fresh snapshot") {
+        val source = mockk<World>()
+        val snapshot = mockk<ChunkSnapshot>()
+        val chunk = mockk<Chunk> {
+            every { world } returns source
+            every { x } returns 1
+            every { z } returns 2
+            every { isLoaded } returns true
+            every { getTileEntities(false) } returns emptyArray()
+            every { getChunkSnapshot(false, true, false) } returns snapshot
+        }
+        every { source.players } returns emptyList()
+        every { source.isChunkLoaded(1, 2) } returns true
+        every { source.getChunkAt(1, 2, false) } returns chunk
+        readReference(source, 1, 2, false, false, true) { false }.isCancelled shouldBe true
+        readReference(source, 1, 2, false, false, true) { true }.join().snapshot shouldBe snapshot
+        verify(exactly = 1) { chunk.getChunkSnapshot(false, true, false) }
+    }
+
     test("an unloaded or incorrect reference fails closed and a late callback reads nothing") {
         val source = mockk<World>()
         lateinit var onLoad: Consumer<Chunk?>

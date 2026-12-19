@@ -140,6 +140,6 @@ internal object ContainerEdits {
 
     private fun write(block: Block, data: BlockData) {
         block.setBlockData(data, false)
-        check(block.blockData == data) { "container_unavailable" }
+        check(block.blockData.sameState(data)) { "container_unavailable" }
     }
 }

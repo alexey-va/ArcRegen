@@ -44,10 +44,10 @@ class WorldQueueTest : FunSpec({
         withQueue {
             store.write(legacy.copy(running = true))
             session(adaptive = true) {
-                pollTicks shouldBe 5L
+                pollTicks shouldBe 1L
                 every { engine.busy } returns true
-                repeat(80) { tick() }
-                status().contains("темп=×4") shouldBe true
+                repeat(500) { tick() }
+                status().contains("темп=×40") shouldBe true
                 issued shouldBe emptyList()
                 every { engine.busy } returns false
                 tick()
@@ -68,14 +68,50 @@ class WorldQueueTest : FunSpec({
                 repeat(7) { tick() }
                 status().contains("темп=×1") shouldBe true
                 issued shouldBe listOf(0, 1)
-                every { plugin.server.averageTickTime } returns 41.0
+                every { plugin.server.averageTickTime } returns 66.0
                 tick()
                 status().contains("ожидание снижения нагрузки") shouldBe true
                 issued shouldBe listOf(0, 1)
                 every { plugin.server.averageTickTime } returns 12.0
-                repeat(8) { tick() }
+                repeat(40) { tick() }
                 issued shouldBe listOf(0, 1, 2)
                 complete(QueueResult.CHANGED)
+            }
+        }
+    }
+
+    test("a job completed inside the adaptive poll can pause or checkpoint before the next admission") {
+        for (result in listOf(QueueResult.HALT, QueueResult.DEFERRED, QueueResult.CHANGED)) {
+            withQueue {
+                store.write(legacy.copy(running = true))
+                session(adaptive = true) {
+                    every { engine.busy } returns true
+                    repeat(500) { tick() }
+                    every { engine.busy } returns false
+                    tick()
+                    issued shouldBe listOf(0)
+                    every { engine.queueBusy } returns true
+                    every { engine.pumpQueue() } answers {
+                        every { engine.queueBusy } returns false
+                        complete(result)
+                    }
+                    tick()
+                    if (result == QueueResult.CHANGED) {
+                        issued shouldBe listOf(0, 1)
+                        complete(QueueResult.CHANGED)
+                    } else {
+                        issued shouldBe listOf(0)
+                        flush()
+                        saved().running shouldBe (result != QueueResult.HALT)
+                        saved().deferred[0] shouldBe (result == QueueResult.DEFERRED)
+                        tick()
+                        if (result == QueueResult.HALT) issued shouldBe listOf(0)
+                        else {
+                            issued shouldBe listOf(0, 1)
+                            complete(QueueResult.CHANGED)
+                        }
+                    }
+                }
             }
         }
     }
@@ -391,9 +427,9 @@ private class QueueFixture(target: UUID, reference: UUID) {
     private lateinit var completion: (QueueResult) -> Unit
     val engine = mockk<RegenEngine>(relaxed = true) {
         every { writeBlocker } returns null
-        every { queued(any(), any(), any()) } answers {
+        every { queued(any(), any(), any(), any()) } answers {
             issued.add(secondArg())
-            completion = thirdArg()
+            completion = lastArg()
         }
     }
     val plugin = mockk<JavaPlugin> {

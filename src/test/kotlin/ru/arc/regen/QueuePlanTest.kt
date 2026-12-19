@@ -26,6 +26,17 @@ class QueuePlanTest : FunSpec({
     fun plan() = QueuePlan(target, reference, 555L,
         listOf(region(-2, -1, 0, 1023), region(0, 0), region(11, 1, 15, 33)), 5, 6, 7, 4, guardKey = 831L)
 
+    test("a read hint follows the filtered mask, never retries or crosses a region boundary") {
+        val p = plan()
+        p.following(0) shouldBe p.chunk(1023)
+        p.following(1023) shouldBe null
+        p.next() shouldBe 0
+        val advanced = p.advance(0, QueueResult.DEFERRED)
+        advanced.following(0) shouldBe null
+        advanced.next() shouldBe 1023
+        advanced.following(1023) shouldBe null
+    }
+
     test("whole columns must fit both fractional borders, including the negative edge") {
         whollyInside(0, 0, 0.0, 0.0, 31.0) shouldBe false
         whollyInside(-1, -1, 0.0, 0.0, 31.0) shouldBe false
@@ -92,7 +103,7 @@ class QueuePlanTest : FunSpec({
                     queue.command(listOf("queue", "resume", "vanilla", old.id)) { error("unexpected resume") }
                 }.message.orEmpty().contains("queue rebuild") shouldBe true
                 queue.tick()
-                verify(exactly = 0) { engine.queued(any(), any(), any()) }
+                verify(exactly = 0) { engine.queued(any(), any(), any(), any()) }
                 queue.closeAsync().get(5, SECONDS)
                 Files.readAllBytes(file.path).contentEquals(bytes) shouldBe true
             } finally {

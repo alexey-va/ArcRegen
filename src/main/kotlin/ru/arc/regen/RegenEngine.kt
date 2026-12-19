@@ -2,7 +2,6 @@ package ru.arc.regen
 
 import org.bukkit.Bukkit
 import org.bukkit.Chunk
-import org.bukkit.ChunkSnapshot
 import org.bukkit.Location
 import org.bukkit.Material
 import org.bukkit.World
@@ -188,10 +187,18 @@ internal class RegenEngine(
 
     fun inspect(filter: QueueFilter): CompletableFuture<Unit> = queue.submit({ !closed }, filter::step)
 
-    fun queued(plan: QueuePlan, index: Int, complete: (QueueResult) -> Unit) {
+    private var preload: CompletableFuture<*>? = null
+
+    fun queued(plan: QueuePlan, index: Int, following: ChunkId?, complete: (QueueResult) -> Unit) {
         val id = plan.chunk(index)
         val selection = Selection(plan.target, plan.reference, RegenArea.chunk(id.x, id.z))
-        start(Batch(selection, null, null, {}, queuedAt = plan.created, completion = complete))
+        start(Batch(selection, null, null, {}, queuedAt = plan.created, following = following, completion = complete))
+        if (settings.adaptiveQueue) pumpQueue()
+    }
+
+    // Both the scheduler and this poll spend the same per-tick allowance. Never run two writers.
+    fun pumpQueue() {
+        if (queueBusy) queue.drainAvailable { Bukkit.getCurrentTick().toLong() }
     }
 
     fun pauseQueue() {
@@ -242,7 +249,7 @@ internal class RegenEngine(
     private inner class Batch(
         val selection: Selection, val owner: String?, val proof: Preview?, val reply: (String) -> Unit,
         immediate: Boolean = false, val repeatCommand: String? = null,
-        val queuedAt: Long? = null, val completion: ((QueueResult) -> Unit)? = null,
+        val queuedAt: Long? = null, val following: ChunkId? = null, val completion: ((QueueResult) -> Unit)? = null,
     ) {
         val actor = when (owner) {
             null, "console", "remote-console" -> null
@@ -316,6 +323,10 @@ internal class RegenEngine(
                 val diff = job.result
                 val code = failure?.message
                 val rollback = job.queueRollback
+                // A failed history event during undo overrides a recoverable conflict or local veto.
+                if (job.written > 0 && history?.ready != true) {
+                    return@run finish("$HISTORY_UNAVAILABLE. Чанк ${id.x} ${id.z}, записано=${job.written}, отменено=${job.reverted}")
+                }
                 if (rollback != null && failure != null && !cancelled && job.canSkipConflict(failure)) {
                     plugin.logger.info("Queue skipped $id after terrain conflict, written=${job.written}, " +
                         "reverted=${job.reverted}, alreadyOriginal=${rollback.original}, preserved=${rollback.changed}")
@@ -463,8 +474,6 @@ internal class RegenEngine(
         var digest: String? = null
         private var loading: CompletableFuture<Chunk>? = null
         private var destination: Chunk? = null
-        private var snapshot: ChunkSnapshot? = null
-        private var reading: CompletableFuture<ReferenceRead>? = null
         private var comparing: CompletableFuture<Pair<TerrainDiff, String>>? = null
         private var verified = 0
         private var checkedTick: Int? = null
@@ -593,6 +602,7 @@ internal class RegenEngine(
                     references.validate(target, source)
                     terrain.validate(target, source)
                     requestTarget()
+                    batch.following?.let { prefetch(it) }
                 }
                 destination = loadedTarget() ?: return false
                 if (batch.selection.force) preserved = guards.preserved(checkNotNull(destination), expireContainers)
@@ -601,7 +611,7 @@ internal class RegenEngine(
                 loading = null
                 if (batch.quickForce) approval = ForceApproval(checkNotNull(destination), expireContainers, checkNotNull(preserved))
             }
-            if (reading == null && comparing == null && result == null) {
+            if (comparing == null) {
                 val chunk = readyTarget() ?: return false
                 if (batch.quickForce) {
                     if (checkedTick != Bukkit.getCurrentTick()) {
@@ -612,22 +622,8 @@ internal class RegenEngine(
                     if (batch.previewOnly) return true
                     check(batch.proof?.approved?.get(id) == digest) { "containers_changed" }
                 }
-                snapshot = chunk.getChunkSnapshot(false, true, false)
-                reading = readReference(source, id.x, id.z, batch.selection.force, expireContainers) {
-                    !closed && active === batch && batch.current === this && work?.isDone == false &&
-                        Bukkit.getWorld(batch.selection.source) === source
-                }
-                return false
-            }
-            if (comparing == null) {
-                val future = checkNotNull(reading)
-                if (!queue.await(future)) return false
-                val ref = checkNotNull(future.getNow(null))
-                reading = null
-                val fixed = preserved.orEmpty() + ref.preserved
-                val a = checkNotNull(snapshot)
-                snapshot = null
-                val b = ref.snapshot
+                val a = chunk.getChunkSnapshot(false, true, false)
+                val targetTiles = preserved.orEmpty()
                 val bottom = target.minHeight
                 val top = target.maxHeight
                 val window = clip
@@ -635,11 +631,19 @@ internal class RegenEngine(
                 val force = batch.selection.force
                 val queued = batch.queuedAt != null
                 val detailed = batch.owner != null && !batch.quickForce && (batch.proof != null || batch.previewOnly)
-                comparing = worker.submit {
-                    val diff = TerrainDiff.compare(a, b, bottom, top, settings, window, includeContainers, fixed, tileTypes, force, queued)
-                    diff to if (detailed) diff.digest() else ""
+                // Capture the reference on its Paper callback, then compare the two immutable
+                // snapshots directly on the worker without another main-thread round trip.
+                comparing = readReference(source, id.x, id.z, force, includeContainers, queued && settings.adaptiveQueue) {
+                    !closed && active === batch && batch.current === this && work?.isDone == false &&
+                        Bukkit.getWorld(batch.selection.source) === source
+                }.thenCompose { ref ->
+                    worker.submit {
+                        val fixed = targetTiles + ref.preserved
+                        val diff = TerrainDiff.compare(a, ref.snapshot, bottom, top, settings, window, includeContainers,
+                            fixed, tileTypes, force, queued)
+                        diff to if (detailed) diff.digest() else ""
+                    }
                 }
-                return false
             }
             if (result == null) {
                 val future = checkNotNull(comparing)
@@ -731,7 +735,29 @@ internal class RegenEngine(
                 checkInactivity()
             }
             if (batch.owner == null && batch.queuedAt == null) check(target.isChunkLoaded(id.x, id.z)) { "chunk_unavailable" }
-            loading = target.getChunkAtAsync(id.x, id.z, false)
+            loading = if (batch.queuedAt != null && settings.adaptiveQueue && target.isChunkLoaded(id.x, id.z)) {
+                CompletableFuture.completedFuture(target.getChunkAt(id.x, id.z, false))
+            } else target.getChunkAtAsync(id.x, id.z, false)
+        }
+
+        // Warm at most one pair. No snapshots, approval, player-world generation or plugin tickets.
+        // Paper can release both chunks immediately. The next job repeats all live checks.
+        private fun prefetch(next: ChunkId) {
+            if (preload?.isDone == false) return
+            if (!insideQueueBorder(target, next.x, next.z) || !insideQueueBorder(source, next.x, next.z)) return
+            if (!wilderness.unchangedSince(next, checkNotNull(batch.queuedAt))) return
+            if (guards.claimRejection(target, next.x, next.z, settings.claimRadius,
+                    settings.requireLands, settings.requireWorldGuard) != null) return
+            preload = target.getChunkAtAsync(next.x, next.z, false).thenCompose { chunk ->
+                if (!Bukkit.isPrimaryThread() || closed || interrupted || active !== batch || batch.cancelled ||
+                    batch.current !== this || chunk == null || chunk.world !== target || !chunk.isLoaded ||
+                    chunk.x != next.x || chunk.z != next.z || Bukkit.getWorld(next.world) !== target ||
+                    Bukkit.getWorld(batch.selection.source) !== source || source.players.isNotEmpty() ||
+                    !wilderness.unchangedSince(next, batch.queuedAt) || !providersReady() ||
+                    guards.rejection(chunk, settings.playerRadius, settings.claimRadius, settings.requireLands,
+                        settings.requireWorldGuard) != null) CompletableFuture.completedFuture(null)
+                else source.getChunkAtAsync(next.x, next.z, true)
+            }.thenAccept { }
         }
 
         // A non-ticking read may expire while Paper creates the reference or the worker compares
@@ -824,7 +850,7 @@ internal class RegenEngine(
                 val change = (if (tile) diff.containers[index - diff.containerStart] else diff.blocks[index]).direction(undo)
                 val block = chunk.getBlock(change.x, change.y, change.z)
                 check(actorBounds?.touchesBlock(block.x, block.y, block.z) != true) { "actor_position" }
-                if (block.blockData != change.before) {
+                if (!block.blockData.sameState(change.before)) {
                     if (!tile && !undo) throw TerrainConflict()
                     error("changed_during_work")
                 }
@@ -889,7 +915,7 @@ internal class RegenEngine(
             }
         }
 
-        private fun unchanged(chunk: Chunk, c: Change<BlockData>) = chunk.getBlock(c.x, c.y, c.z).blockData == c.before
+        private fun unchanged(chunk: Chunk, c: Change<BlockData>) = chunk.getBlock(c.x, c.y, c.z).blockData.sameState(c.before)
 
         private fun checkApproved(change: Change<BlockData>, hash: ByteArray) {
             val key = tileKey(change.x, change.y, change.z)

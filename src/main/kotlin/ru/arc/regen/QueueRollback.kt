@@ -1,5 +1,7 @@
 package ru.arc.regen
 
+import org.bukkit.block.data.BlockData
+
 /** Only a mismatch observed before a terrain edit can opt into this recovery path. */
 internal class TerrainConflict : IllegalStateException("changed_during_work")
 
@@ -22,12 +24,13 @@ internal class QueueRollback(private val conflict: TerrainConflict) {
         private set
 
     /** True means a write was performed and confirmed. No other state may be overwritten. */
-    fun <T> undo(change: Change<T>, read: () -> T, restore: () -> Unit): Boolean {
-        when (read()) {
-            change.before -> original++
-            change.after -> {
+    fun undo(change: Change<BlockData>, read: () -> BlockData, restore: () -> Unit): Boolean {
+        val current = read()
+        when {
+            current.sameState(change.before) -> original++
+            current.sameState(change.after) -> {
                 restore()
-                check(read() == change.before) { "rollback_write_failed" }
+                check(read().sameState(change.before)) { "rollback_write_failed" }
                 return true
             }
             else -> changed++

@@ -134,6 +134,30 @@ class RegenTest : FunSpec({
         }
     }
 
+    test("air variants never consume the change limit or hide a real block in the same section") {
+        MockBukkitTestRuntime.open().use {
+            val air = Material.AIR.createBlockData()
+            val cave = Material.CAVE_AIR.createBlockData()
+            val log = Material.OAK_LOG.createBlockData()
+            fun image(reference: Boolean) = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(ChunkSnapshot::class.java)) { _, method, args ->
+                when (method.name) {
+                    "getX", "getZ" -> 0
+                    "getBlockData" -> if (!reference) air else if (args[1] == 3) log else cave
+                    else -> error(method.name)
+                }
+            } as ChunkSnapshot
+            for (queued in listOf(false, true)) {
+                val diff = TerrainDiff.compare(image(false), image(true), 0, 4,
+                    config().copy(maxBlocks = 1), Clip(2, 7, 2, 7), queued = queued)
+                diff.blocks shouldBe listOf(Change(2, 3, 7, air, log))
+                val same = diff.copy(blocks = listOf(diff.blocks.single().copy(before = cave)))
+                same.digest() shouldBe diff.digest()
+                val wet = diff.copy(blocks = listOf(diff.blocks.single().copy(before = Material.WATER.createBlockData())))
+                (wet.digest() == diff.digest()) shouldBe false
+            }
+        }
+    }
+
     test("negative height, top corner, biome grid, limits and changed sculk") {
         MockBukkitTestRuntime.open().use {
             val stone = Material.STONE.createBlockData()

@@ -18,7 +18,8 @@ worlds: []
 player-radius: 2
 claim-radius: 2
 queue-interval-ticks: 40
-# Allow a confirmed vanilla queue to run up to four times as often under light load.
+# Allow a confirmed vanilla queue to start up to one chunk per tick (up to 40x).
+# The adaptive queue slows under load and stops new work below 15 TPS or above 65 ms per tick.
 # This never changes the regular inactivity scan or the work budget per tick.
 adaptive-queue: false
 max-block-changes: 8192

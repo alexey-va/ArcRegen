@@ -8,6 +8,11 @@ import org.bukkit.block.data.type.Leaves
 import java.security.MessageDigest
 import java.util.HexFormat
 
+// Purpur reads an entirely empty section as AIR even when its palette contains CAVE_AIR.
+// The last removal can change what reads return for other positions in the same section.
+internal fun BlockData.sameState(other: BlockData): Boolean =
+    this == other || material.isAir && other.material.isAir
+
 // Vanilla recalculates distance as neighbouring logs and leaves change. Keep decay, hydration,
 // player-placed leaves and every other state change in the diff.
 internal fun derivedLeafDistance(a: BlockData, b: BlockData): Boolean {
@@ -61,14 +66,15 @@ data class TerrainDiff(
     /** A repeated force command approves terrain in the selected chunks, never a different set of container edits. */
     fun digest(force: Boolean = false): String {
         val hash = MessageDigest.getInstance("SHA-256")
+        fun BlockData.canonical() = if (material.isAir) "minecraft:air" else asString
         fun add(kind: Char, change: Change<*>, before: String, after: String) {
             hash.update("$kind ${change.x} ${change.y} ${change.z} $before $after\n".encodeToByteArray())
         }
         if (!force) {
-            for (c in blocks) add('B', c, c.before.asString, c.after.asString)
+            for (c in blocks) add('B', c, c.before.canonical(), c.after.canonical())
             for (c in biomes) add('M', c, c.before.key.toString(), c.after.key.toString())
         }
-        for (c in containers) add('C', c, c.before.asString, c.after.asString)
+        for (c in containers) add('C', c, c.before.canonical(), c.after.canonical())
         return HexFormat.of().formatHex(hash.digest())
     }
 
@@ -91,7 +97,7 @@ data class TerrainDiff(
                 if (states?.same(x, y, z) == true) continue
                 val a = before.getBlockData(x, y, z)
                 val b = source.getBlockData(x, y, z)
-                if (a == b || (queued && derivedLeafDistance(a, b))) continue
+                if (a.sameState(b) || (queued && derivedLeafDistance(a, b))) continue
                 // Paper may have the block (e.g. a bee nest) in the palette before its
                 // block entity is materialized. Never let it become a plain terrain edit.
                 val key = tileKey(x, y, z)

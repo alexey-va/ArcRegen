@@ -209,14 +209,17 @@ internal class WorldQueue(
 
     fun tick() {
         if (closed || !running) return
-        val p = plan ?: return
         try {
+            if (settings.adaptiveQueue && engine.queueBusy) engine.pumpQueue()
+            // The pump can finish or pause a job synchronously and replace the saved plan.
+            val p = plan?.takeIf { it.running } ?: return
             val available = !writing && !engine.busy && !engine.manualPending && engine.writeBlocker == null
             if (!pace.allow(plugin.server.averageTickTime, plugin.server.tps[0], available)) return
             check(p.guardKey == guardKey()) { "Изменились защиты очереди" }
             check(activity.covers(p.target, p.created)) { "История действий после сканирования неполная" }
             val index = checkNotNull(p.next())
-            engine.queued(p, index) { outcome ->
+            val following = if (pace.multiplier >= 20) p.following(index) else null
+            engine.queued(p, index, following) { outcome ->
                 if (closed) return@queued
                 val result = if (index == recoveryHead && outcome == QueueResult.SKIPPED) QueueResult.DEFERRED else outcome
                 // A pause during the job supersedes the captured permission, even on a late success.

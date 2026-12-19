@@ -28,50 +28,48 @@ class QueuePaceTest : FunSpec({
         shouldThrow<IllegalStateException> { RegenSettings.read(config) }
     }
 
-    test("a healthy 40 tick queue starts at 1x, steps up twice and caps at 120 starts per minute") {
+    test("an adaptive 40 tick pass ramps up to one admission per tick, never multiple jobs") {
         val pace = QueuePace(40, true)
-        pace.pollTicks shouldBe 5L
-        val starts = (5..1600 step 5).filter { tick ->
-            val allowed = pace.allow(20.0, 19.8, true)
-            pace.multiplier shouldBe when {
-                tick < 200 -> 1
-                tick < 400 -> 2
-                else -> 4
-            }
+        pace.pollTicks shouldBe 1L
+        val starts = (1..1800).filter { tick ->
+            val allowed = pace.allow(30.0, 20.0, true)
+            pace.multiplier shouldBe listOf(1, 2, 4, 8, 20, 40)[minOf(5, tick / 100)]
             allowed
         }
-        starts shouldBe (40..200 step 40).toList() + (220..400 step 20).toList() + (410..1600 step 10).toList()
+        starts.first() shouldBe 40
+        starts.filter { it > 500 } shouldBe (501..1800).toList()
     }
 
-    test("either load signal cuts the rate before the next start and recovery needs consecutive good samples") {
+    test("either load signal cuts the rate immediately, recovery requires sustained headroom") {
         val pace = QueuePace(40, true)
-        repeat(80) { pace.allow(10.0, 20.0, true) }
-        pace.allow(20.01, 20.0, true) shouldBe false
-        pace.multiplier shouldBe 2
-        repeat(2) { pace.allow(30.0, 19.5, true) shouldBe false }
-        pace.allow(30.0, 19.5, true) shouldBe true
-        pace.allow(10.0, 19.49, true) shouldBe false
+        repeat(500) { pace.allow(10.0, 20.0, false) }
+        for ((mspt, tps, rate) in listOf(
+            Triple(43.01, 20.0, 20), Triple(43.0, 17.99, 8), Triple(55.01, 20.0, 4),
+            Triple(60.0, 15.99, 1),
+        )) {
+            pace.allow(mspt, tps, false)
+            pace.multiplier shouldBe rate
+        }
+        repeat(99) { pace.allow(10.0, 20.0, false) }
+        pace.allow(65.0, 15.0, true) shouldBe true
+        repeat(99) { pace.allow(10.0, 20.0, false) }
         pace.multiplier shouldBe 1
-        repeat(39) { pace.allow(9.0, 20.0, true) }
-        pace.allow(30.01, 20.0, true)
-        repeat(39) { pace.allow(9.0, 20.0, true) }
-        pace.multiplier shouldBe 1
-        pace.allow(10.0, 19.79, true)
+        pace.allow(10.0, 20.0, false)
         pace.multiplier shouldBe 2
-        repeat(40) { pace.allow(10.0, 20.0, true) }
-        pace.multiplier shouldBe 4
-        pace.allow(10.0, 19.79, true)
-        pace.multiplier shouldBe 2
+        repeat(400) { pace.allow(10.0, 20.0, false) }
+        pace.multiplier shouldBe 40
+        pace.allow(12.0, 18.9, false)
+        pace.multiplier shouldBe 20
     }
 
     test("overload and invalid metrics block work and discard accumulated credit") {
-        for ((mspt, tps) in listOf(40.1 to 20.0, 5.0 to 18.99, Double.NaN to 20.0, 1.0 to Double.NaN)) {
+        for ((mspt, tps) in listOf(65.1 to 20.0, 5.0 to 14.99, Double.NaN to 20.0, 1.0 to Double.NaN)) {
             val pace = QueuePace(40, true)
-            repeat(80) { pace.allow(9.0, 20.0, false) shouldBe false }
+            repeat(520) { pace.allow(9.0, 20.0, false) shouldBe false }
             pace.allow(mspt, tps, true) shouldBe false
             pace.multiplier shouldBe 0
-            repeat(7) { pace.allow(40.0, 19.0, true) shouldBe false }
-            pace.allow(40.0, 19.0, true) shouldBe true
+            repeat(39) { pace.allow(65.0, 15.0, true) shouldBe false }
+            pace.allow(65.0, 15.0, true) shouldBe true
             pace.multiplier shouldBe 1
         }
     }
@@ -79,9 +77,9 @@ class QueuePaceTest : FunSpec({
     test("slow jobs do not queue catch-up bursts and non-divisible intervals round up") {
         for (base in listOf(20L, 39L, 40L, 41L, 72000L)) {
             val pace = QueuePace(base, true)
-            repeat((base / 5 + 81).toInt()) { pace.allow(10.0, 20.0, false) shouldBe false }
+            repeat((base + 500).toInt()) { pace.allow(10.0, 20.0, false) shouldBe false }
             pace.allow(10.0, 20.0, true) shouldBe true
-            val polls = ((base + 19) / 20).toInt()
+            val polls = ((base + 39) / 40).toInt()
             repeat(polls - 1) { pace.allow(10.0, 20.0, true) shouldBe false }
             pace.allow(10.0, 20.0, true) shouldBe true
         }

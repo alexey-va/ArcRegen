@@ -18,6 +18,41 @@ import java.util.logging.Level
 import java.util.logging.Logger
 
 class BlockHistoryTest : FunSpec({
+    test("only verified CoreProtect releases can use the internal consumer") {
+        supportsHistoryQueue("23.2", 11) shouldBe true
+        supportsHistoryQueue("25.0", 13) shouldBe true
+        supportsHistoryQueue("25.0", 11) shouldBe false
+        supportsHistoryQueue("25.1", 13) shouldBe false
+    }
+
+    test("empty sections can read back ordinary air after a cave-air removal, including FAWE and undo") {
+        MockBukkitTestRuntime.open().use { paper ->
+            val log = HistoryFixture()
+            val chunk = paper.addSimpleWorld("target").getChunkAt(0, 0)
+            val block = chunk.getBlock(2, 0, 7)
+            val air = Material.AIR.createBlockData()
+            val cave = Material.CAVE_AIR.createBlockData()
+            val stone = Material.STONE.createBlockData()
+            val removal = Change(2, 0, 7, stone, cave)
+            block.setStateForTest(stone)
+            log.history.edit(block, removal) { block.setStateForTest(air) }
+            val rollback = QueueRollback(TerrainConflict())
+            rollback.undo(removal, { block.blockData }) {
+                log.history.edit(block, removal.direction(true)) { block.setStateForTest(stone) }
+            } shouldBe true
+            log.history.batch(chunk, listOf(removal), 0, 1) { block.setStateForTest(air) }
+            log.rows.map { it.first to it.second.type } shouldBe listOf(
+                "-" to Material.STONE, "+" to Material.STONE, "-" to Material.STONE,
+            )
+            block.setStateForTest(Material.WATER.createBlockData())
+            rollback.undo(removal, { block.blockData }) { error("must preserve water") } shouldBe false
+            rollback.changed shouldBe 1
+            val water = removal.copy(before = block.blockData)
+            shouldThrow<IllegalStateException> { log.history.edit(block, water) {} }.message shouldBe "block_write_failed"
+            log.rows.size shouldBe 3
+        }
+    }
+
     test("removal, placement, state-only replacement and guarded compensation use real world snapshots") {
         MockBukkitTestRuntime.open().use { paper ->
             val log = HistoryFixture()
@@ -104,6 +139,24 @@ class BlockHistoryTest : FunSpec({
         }
     }
 
+    test("a consumer halting during a successful API call blocks new writes but not compensation") {
+        MockBukkitTestRuntime.open().use { paper ->
+            var halted = false
+            val log = HistoryFixture { halted }
+            val block = paper.addSimpleWorld("target").getBlockAt(0, 76, 0)
+            val change = Change(0, 76, 0, Material.AIR.createBlockData(), Material.STONE.createBlockData())
+            every { log.api.logPlacement(any(), any<BlockState>()) } answers { halted = true; true }
+            log.history.ready shouldBe true
+            log.history.edit(block, change) { block.setStateForTest(change.after) }
+            log.history.healthy shouldBe false
+            log.history.edit(block, change.direction(true)) { block.setStateForTest(change.before) }
+            block.type shouldBe Material.AIR
+            halted = false
+            log.history.ready shouldBe false
+            log.history.status().contains("установок=0, ошибок=1") shouldBe true
+        }
+    }
+
     test("a disabled API or plugin prevents logging readiness") {
         val log = HistoryFixture()
         log.history.ready shouldBe true
@@ -123,7 +176,7 @@ private fun Block.setStateForTest(data: BlockData) {
     state.blockData = data
 }
 
-private class HistoryFixture {
+private class HistoryFixture(halted: () -> Boolean = { false }) {
     val rows = mutableListOf<Pair<String, BlockState>>()
     val provider = mockk<Plugin> { every { isEnabled } returns true }
     val api = mockk<CoreProtectAPI> {
@@ -131,5 +184,5 @@ private class HistoryFixture {
         every { logRemoval("#ArcRegen", any<BlockState>()) } answers { rows.add("-" to secondArg<BlockState>()) }
         every { logPlacement("#ArcRegen", any<BlockState>()) } answers { rows.add("+" to secondArg<BlockState>()) }
     }
-    val history = BlockHistory(provider, api, Logger.getAnonymousLogger().apply { level = Level.OFF })
+    val history = BlockHistory(provider, api, Logger.getAnonymousLogger().apply { level = Level.OFF }, persistenceHalted = halted)
 }

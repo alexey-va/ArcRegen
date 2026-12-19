@@ -139,7 +139,7 @@ internal object SignEdits {
 
     private fun write(block: Block, data: BlockData) {
         block.setBlockData(data, false)
-        check(block.blockData == data) { "sign_unavailable" }
+        check(block.blockData.sameState(data)) { "sign_unavailable" }
     }
 
     private inline fun withRecovery(recover: () -> Unit, edit: () -> Unit) {
