@@ -1,5 +1,6 @@
 package ru.arc.regen
 
+import org.bukkit.Bukkit
 import org.bukkit.World
 import org.bukkit.configuration.file.YamlConfiguration
 import org.bukkit.entity.EntityType
@@ -30,6 +31,8 @@ internal class WorldQueue(
     private val running get() = plan?.running == true
     // Console opt-ins expire on pause or restart. ARQ snapshots never grant exceptions.
     private var allowedEntities = emptySet<EntityType>()
+    private var claimsOnly = false
+    private var waitingForPlayer = false
     private var write: CompletableFuture<QueuePlan>? = null
     private val writing get() = write != null
     private var dirty = false
@@ -107,6 +110,7 @@ internal class WorldQueue(
             !running && (writing || engine.queueBusy) -> "останавливается"
             !running -> "на паузе"
             engine.manualBusy -> "уступает ручному заданию"
+            waitingForPlayer -> "ждёт выхода игрока из чанка"
             waitingForConfirmation(p) -> "ждёт подтверждения участка"
             engine.writeBlocker != null -> "ждёт CoreProtect"
             pace.multiplier == 0 -> "ждёт снижения нагрузки"
@@ -132,6 +136,7 @@ internal class WorldQueue(
             fault != null -> "ошибка · пауза ($fault)"
             p.remaining == 0 -> "завершена"
             running && engine.manualBusy -> "уступает ручному заданию"
+            running && waitingForPlayer -> "ожидание выхода игрока из чанка"
             running && waitingForConfirmation(p) -> "ожидание подтверждения участка"
             writing && running -> "сохранение"
             running && engine.writeBlocker != null -> "ожидание CoreProtect"
@@ -146,8 +151,11 @@ internal class WorldQueue(
             pace.multiplier == 0 -> "темп=ожидание снижения нагрузки, "
             else -> "темп=×${pace.multiplier}, "
         }
-        val exceptions = if (allowedEntities.isEmpty()) "" else
-            "исключения=" + queueEntityFlags.filterValues { it in allowedEntities }.keys.joinToString(" ") + ", "
+        val exceptions = when {
+            claimsOnly -> "$CLAIMS_ONLY, буфер приватов=${settings.claimRadius}, "
+            allowedEntities.isEmpty() -> ""
+            else -> "исключения=" + queueEntityFlags.filterValues { it in allowedEntities }.keys.joinToString(" ") + ", "
+        }
         return "Очередь $phase · id=${p.id}, всего=${p.total}, осталось=${p.remaining}, " +
             "восстановлено=${p.changed}, совпало=${p.unchanged}, пропущено=${p.skipped}, " +
             "отложено=${p.deferred.cardinality()}$pending, $tempo${speed.description()}, " +
@@ -187,12 +195,14 @@ internal class WorldQueue(
         if (current.running) {
             pace.reset()
             allowedEntities = emptySet()
+            claimsOnly = false
+            waitingForPlayer = false
             plan = current.copy(running = false)
             dirty = true
         }
     }
 
-    fun command(args: List<String>, allowed: Set<EntityType> = emptySet(), reply: (String) -> Unit) {
+    fun command(args: List<String>, allowed: Set<EntityType> = emptySet(), onlyClaims: Boolean = false, reply: (String) -> Unit) {
         val action = args.getOrNull(1)?.lowercase()
         when {
             action == "status" && args.size == 2 -> reply(status())
@@ -222,8 +232,17 @@ internal class WorldQueue(
                 }
                 require(args[3] == p.id) { "Не совпадает номер очереди" }
                 check(!dirty) { "Не сохранён прогресс. Повторите /arcregen queue pause" }
+                if (onlyClaims) {
+                    require(allowed.isEmpty() && p.remaining == p.deferred.cardinality()) {
+                        "$CLAIMS_ONLY доступен только для отложенных чанков после основного прохода"
+                    }
+                    check(plugin.server.minecraftVersion == "1.21.11") { "$CLAIMS_ONLY проверен только на 1.21.11" }
+                    plugin.logger.info("$CLAIMS_ONLY · ${target.name} · ${p.id} · осталось=${p.remaining}, " +
+                        "буфер приватов=${settings.claimRadius}, постройки и вещи вне приватов могут исчезнуть")
+                }
                 plan = p.resumed().copy(running = true)
                 allowedEntities = allowed
+                claimsOnly = onlyClaims
                 fault = null
                 dirty = true
                 checkpoint(reply)
@@ -296,13 +315,23 @@ internal class WorldQueue(
             check(p.guardKey == guardKey()) { "Изменились защиты очереди" }
             check(activity.covers(p.target, p.created)) { "История действий после сканирования неполная" }
             val index = checkNotNull(p.next())
+            if (claimsOnly) {
+                check(index < p.cursor && p.deferred[index]) { "Чанк не входит в отложенный остаток" }
+                val id = p.chunk(index)
+                waitingForPlayer = checkNotNull(Bukkit.getWorld(p.target)).players.any {
+                    val at = it.location
+                    at.blockX shr 4 == id.x && at.blockZ shr 4 == id.z
+                }
+                if (waitingForPlayer) return
+            }
             val admitted = if (pace.multiplier >= 20 || speed.prefetch == 0) speed else speed.copy(prefetch = 0)
-            engine.queued(p, index, admitted, allowedEntities) { outcome ->
+            engine.queued(p, index, admitted, allowedEntities, claimsOnly) { outcome ->
                 if (closed) return@queued
                 val result = if (index == recoveryHead && outcome == QueueResult.SKIPPED) QueueResult.DEFERRED else outcome
                 // A pause during the job supersedes the captured permission, even on a late success.
                 val current = checkNotNull(plan)
                 val next = current.advance(index, result)
+                waitingForPlayer = running && result == QueueResult.WAIT_FOR_PLAYER
                 recoveryHead = if (result == QueueResult.HALT) index else null
                 plan = next
                 if (result == QueueResult.HALT || next.next() == null) stop()
@@ -317,10 +346,15 @@ internal class WorldQueue(
         }
     }
 
+    // A restart must not silently switch a restricted retry to the normal rule
+    // for WorldGuard (intersection without the extra buffer). Persist only its pause.
+    private fun diskPlan(current: QueuePlan) = if (claimsOnly) current.copy(running = false) else current
+
     private fun checkpoint(onStarted: ((String) -> Unit)? = null) {
         if (!dirty || writing) return
         val current = checkNotNull(plan)
-        val saving = io.submit { store.write(current) }
+        val snapshot = diskPlan(current)
+        val saving = io.submit { store.write(snapshot) }
         write = saving
         saving.whenComplete { _, failure ->
             tasks.runSync(token) {
@@ -343,7 +377,7 @@ internal class WorldQueue(
     fun closeAsync(): CompletableFuture<Unit> {
         if (closed) return io.closeAsync()
         closed = true
-        val pending = plan?.takeIf { dirty }
+        val pending = plan?.takeIf { dirty }?.let(::diskPlan)
         val saving = write
         return if (pending == null) io.closeAsync() else io.closeAsync {
             // The serial worker has drained. Its callback may never reach the stopped game thread.

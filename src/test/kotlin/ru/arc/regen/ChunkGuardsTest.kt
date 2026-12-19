@@ -230,6 +230,41 @@ class ChunkGuardsTest : FunSpec({
         }
     }
 
+    test("claims-only always queries both buffers and rejects newly claimed or unreadable land") {
+        guardScenario { _, chunk, world, _ ->
+            var land = ClaimStatus()
+            var region = ClaimStatus()
+            val guards = ChunkGuards(ClaimGuard { _, _, _, radius, _, fingerprint ->
+                radius shouldBe 2
+                fingerprint shouldBe false
+                land
+            }, ClaimGuard { _, _, _, radius, _, fingerprint ->
+                radius shouldBe 2
+                fingerprint shouldBe false
+                region
+            })
+            fun blocked() = guards.rejection(chunk, 2, 2, requireLands = true, requireWorldGuard = true, claimsOnly = true)
+            blocked() shouldBe null
+            land = ClaimStatus(lands = true)
+            blocked() shouldBe "lands_claim"
+            land = ClaimStatus(rejection = "lands_unavailable")
+            blocked() shouldBe "lands_unavailable"
+            land = ClaimStatus()
+            region = ClaimStatus(worldGuard = true)
+            blocked() shouldBe "worldguard_region"
+            region = ClaimStatus(rejection = "worldguard_unavailable")
+            blocked() shouldBe "worldguard_unavailable"
+            region = ClaimStatus()
+            val player = mockk<Player>()
+            every { world.players } returns listOf(player)
+            every { player.location } returns Location(world, -17.0, 63.0, 15.0)
+            blocked() shouldBe null
+            every { player.location } returns Location(world, -16.0, 63.0, 15.0)
+            blocked() shouldBe "player_nearby"
+            verify(exactly = 0) { chunk.entities; chunk.getTileEntities(false) }
+        }
+    }
+
     test("the player radius includes diagonals and negative block coordinates") {
         guardScenario { _, chunk, world, guards ->
             val player = mockk<Player>()

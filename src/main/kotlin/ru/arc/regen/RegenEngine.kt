@@ -229,12 +229,17 @@ internal class RegenEngine(
 
     private val preloads = mutableMapOf<ChunkId, CompletableFuture<*>>()
 
-    fun queued(plan: QueuePlan, index: Int, speed: QueueSpeed, allowedEntities: Set<EntityType>, complete: (QueueResult) -> Unit) {
+    fun queued(
+        plan: QueuePlan, index: Int, speed: QueueSpeed, allowedEntities: Set<EntityType>,
+        claimsOnly: Boolean = false, complete: (QueueResult) -> Unit,
+    ) {
+        require(!claimsOnly || (index < plan.cursor && plan.deferred[index] && allowedEntities.isEmpty()))
         val id = plan.chunk(index)
         val selection = Selection(plan.target, plan.reference, RegenArea.chunk(id.x, id.z))
         val sameBudget = budgetNanos == speed.tickNanos
         start(Batch(selection, null, null, {}, queuedAt = plan.created, speed = speed,
-            following = plan.following(index, speed.prefetch), allowedEntities = allowedEntities, completion = complete))
+            following = plan.following(index, speed.prefetch), allowedEntities = allowedEntities,
+            claimsOnly = claimsOnly, completion = complete))
         // A replacement must wait for the next tick to avoid spending a second allowance.
         if (speed.adaptive && sameBudget) pumpQueue()
     }
@@ -323,6 +328,7 @@ internal class RegenEngine(
         immediate: Boolean = false, val repeatCommand: String? = null,
         val queuedAt: Long? = null, val speed: QueueSpeed? = null, val following: List<ChunkId> = emptyList(),
         val allowedEntities: Set<EntityType> = emptySet(),
+        val claimsOnly: Boolean = false,
         val completion: ((QueueResult) -> Unit)? = null,
     ) {
         val actor = when (owner) {
@@ -398,10 +404,22 @@ internal class RegenEngine(
                 done++
                 val diff = job.result
                 val code = failure?.message
+                if (claimsOnly && (code in SKIPS || diff != null && diff.kept > 0)) {
+                    plugin.logger.info("$CLAIMS_ONLY · чанк ${id.x} ${id.z} · причина=${code ?: "container_boundary"}, " +
+                        "сохранено блоков на границе=${diff?.kept ?: 0}")
+                }
                 val rollback = job.queueRollback
                 // A failed history event during undo overrides a recoverable conflict or local veto.
                 if (job.written > 0 && history?.ready != true) {
                     return@run finish("$HISTORY_UNAVAILABLE. Чанк ${id.x} ${id.z}, записано=${job.written}, отменено=${job.reverted}")
+                }
+                // A player can enter after admission. Leave the cursor here, including when
+                // their arrival also blocked compensation. Re-read all guards and terrain on exit.
+                if (claimsOnly && !cancelled && job.waitForPlayer(failure)) {
+                    if (job.written > job.reverted) plugin.logger.warning(
+                        "$CLAIMS_ONLY · игрок вошёл в чанк ${id.x} ${id.z}, записано=${job.written}, " +
+                            "отменено=${job.reverted}, повтор после выхода")
+                    return@run finish(outcome = QueueResult.WAIT_FOR_PLAYER)
                 }
                 if (rollback != null && failure != null && !cancelled && job.canSkipConflict(failure)) {
                     plugin.logger.info("Queue skipped $id after terrain conflict, written=${job.written}, " +
@@ -410,7 +428,7 @@ internal class RegenEngine(
                     if (queuedAt != null && !cancelled && job.canDefer(failure)) {
                         plugin.logger.warning("Queue deferred $id, written=${job.written}, reverted=${job.reverted}, " +
                             "cause=$code, rollback=${job.undoBlocker}")
-                        return@run finish(deferred = true)
+                        return@run finish(outcome = QueueResult.DEFERRED)
                     }
                     plugin.logger.log(Level.WARNING,
                         "Restore interrupted at $id after ${job.written} edits, reverted=${job.reverted}, " +
@@ -422,7 +440,7 @@ internal class RegenEngine(
                     // Legacy queues can restart at a partially edited chunk without a marker.
                     // Keep it eligible even if the entity is already present on this visit.
                     queuedAt != null && failure is LocalProtection && code == "protected_entity" ->
-                        return@run finish(deferred = true)
+                        return@run finish(outcome = QueueResult.DEFERRED)
                     failure != null && code in SKIPS -> skip(checkNotNull(code))
                     failure != null -> {
                         if (failure.cause != null || failure !is IllegalStateException && failure !is IllegalArgumentException) {
@@ -467,7 +485,7 @@ internal class RegenEngine(
 
         private fun skip(code: String) { skips[code] = (skips[code] ?: 0) + 1 }
 
-        private fun finish(failure: String? = null, deferred: Boolean = false) {
+        private fun finish(failure: String? = null, outcome: QueueResult? = null) {
             active = null
             // Leave the native drain before changing its tick budget. Until
             // handoff, busy also covers the gap between this job and the next.
@@ -476,7 +494,7 @@ internal class RegenEngine(
                 if (failure != null) plugin.logger.warning(summary("Очередь остановлена ($failure)"))
                 completion.invoke(when {
                     failure != null || cancelled -> QueueResult.HALT
-                    deferred -> QueueResult.DEFERRED
+                    outcome != null -> outcome
                     affected > 0 -> QueueResult.CHANGED
                     "unchanged" in skips -> QueueResult.UNCHANGED
                     else -> QueueResult.SKIPPED
@@ -533,6 +551,8 @@ internal class RegenEngine(
         private val expireContainers = batch.queuedAt == null && policy?.expireContainers == true && policy.inactivity > 0
         private var preserved: Set<Int>? = null
         private val originals = mutableMapOf<Int, Container>()
+        private var referenceTiles: CompletableFuture<Map<Int, TileState>>? = null
+        private val tileEdits = mutableMapOf<Int, ClaimsTile>()
         private val signs = mutableMapOf<Int, Sign>()
         private var approval: ForceApproval? = null
         private val inventories = linkedMapOf<Int, ByteArray>()
@@ -577,6 +597,10 @@ internal class RegenEngine(
         fun canDefer(failure: Throwable): Boolean =
             failure === stopped && canDeferPartial(failure, undoBlocker, undoFailed)
 
+        fun waitForPlayer(failure: Throwable?): Boolean =
+            failure is LocalProtection && failure.message in setOf("player_nearby", "activity") && !undoFailed &&
+                (written == reverted || failure === stopped && undoBlocker == "player_nearby")
+
         fun run(finish: (Throwable?) -> Unit) {
             val future = queue.submit({ !closed && active === batch }, ::step)
             work = future
@@ -616,7 +640,7 @@ internal class RegenEngine(
                     Bukkit.getWorld(id.world) !== target -> "world_unloaded"
                     !providersReady() -> "block_protection_unavailable"
                     else -> guards.rejection(chunk, 0, settings.claimRadius, settings.requireLands, settings.requireWorldGuard,
-                        expireContainers, batch.ignoredPlayer, allowedClaims, preserved, batch.allowedEntities) { live ->
+                        expireContainers, batch.ignoredPlayer, allowedClaims, preserved, batch.allowedEntities, batch.claimsOnly) { live ->
                         // A newly protected block can veto its own undo, not unrelated terrain.
                         undoTiles = live
                         true
@@ -670,7 +694,12 @@ internal class RegenEngine(
             return true
         }
 
+        private fun currentReference() = !closed && active === batch && batch.current === this && work?.isDone == false &&
+            Bukkit.getWorld(batch.selection.source) === source
+
         private fun forwardStep(): Boolean {
+            // A click can invalidate a pending snapshot before the next player check.
+            if (batch.claimsOnly && id in batch.touched) throw LocalProtection("activity")
             check(!interrupted && id !in batch.touched && batch.proof?.invalidated(id) != true) { "activity" }
             check(Bukkit.getWorld(id.world) === target && Bukkit.getWorld(batch.selection.source) === source) { "Мир выгружен" }
             if (destination == null) {
@@ -721,14 +750,13 @@ internal class RegenEngine(
                 val detailed = batch.owner != null && !batch.quickForce && (batch.proof != null || batch.previewOnly)
                 // Capture the reference on its Paper callback, then compare the two immutable
                 // snapshots directly on the worker without another main-thread round trip.
-                comparing = readReference(source, id.x, id.z, force, includeContainers, batch.speed?.adaptive == true) {
-                    !closed && active === batch && batch.current === this && work?.isDone == false &&
-                        Bukkit.getWorld(batch.selection.source) === source
-                }.thenCompose { ref ->
+                val claimsOnly = batch.claimsOnly
+                comparing = readReference(source, id.x, id.z, force, includeContainers, batch.speed?.adaptive == true,
+                    claimsOnly, ::currentReference).thenCompose { ref ->
                     worker.submit {
                         val fixed = targetTiles + ref.preserved
                         val diff = TerrainDiff.compare(a, ref.snapshot, bottom, top, settings, window, includeContainers,
-                            fixed, tileTypes, force, queued)
+                            fixed, tileTypes, force, queued, claimsOnly)
                         diff to if (detailed) diff.digest() else ""
                     }
                 }
@@ -740,7 +768,11 @@ internal class RegenEngine(
                 digest = fingerprint
                 terrain.validate(target, source)
                 result = diff
+                if (batch.claimsOnly && diff.containers.any { it.after.material in tileTypes }) {
+                    referenceTiles = readReferenceTiles(source, id.x, id.z, diff, tileTypes, ::currentReference)
+                }
             }
+            referenceTiles?.let { if (!queue.await(it)) return false }
             val diff = checkNotNull(result)
             val chunk = readyTarget() ?: return false
             if (checkedTick != Bukkit.getCurrentTick()) {
@@ -818,7 +850,8 @@ internal class RegenEngine(
                 check(allowedClaims == null || allowedClaims == current) { "claims_changed" }
                 allowedClaims = current
             } else {
-                guards.claimRejection(target, id.x, id.z, settings.claimRadius, settings.requireLands, settings.requireWorldGuard)
+                guards.claimRejection(target, id.x, id.z, settings.claimRadius, settings.requireLands, settings.requireWorldGuard,
+                    bufferRegions = batch.claimsOnly)
                     ?.let { error(it) }
                 checkInactivity()
             }
@@ -891,7 +924,7 @@ internal class RegenEngine(
 
         private fun checkInactivity() {
             batch.queuedAt?.let {
-                check(wilderness.unchangedSince(id, it)) { "recent_activity" }
+                check(batch.claimsOnly || wilderness.unchangedSince(id, it)) { "recent_activity" }
                 return
             }
             wilderness.hold(id, policy?.inactivity ?: 0, System.currentTimeMillis())?.let { error(it.code) }
@@ -904,7 +937,8 @@ internal class RegenEngine(
             check(source.players.isEmpty()) { "В эталоне есть игроки" }
             check(providersReady()) { "block_protection_unavailable" }
             guards.rejection(checkNotNull(destination), settings.playerRadius, settings.claimRadius, settings.requireLands,
-                settings.requireWorldGuard, expireContainers, batch.ignoredPlayer, allowedClaims, preserved, batch.allowedEntities) { live ->
+                settings.requireWorldGuard, expireContainers, batch.ignoredPlayer, allowedClaims, preserved, batch.allowedEntities,
+                batch.claimsOnly) { live ->
                 // Reading an unrelated pending tile can materialize it between ticks.
                 val diff = result ?: return@rejection false
                 if ((0 until diff.size).any { diff.protectedAt(it, live) }) return@rejection false
@@ -968,12 +1002,28 @@ internal class RegenEngine(
                     if (write) checkNotNull(history).edit(block, change) { block.setBlockData(change.after, false) }
                     return
                 }
-                check(expireContainers) { "container_unavailable" }
+                check(expireContainers || batch.claimsOnly) { "container_unavailable" }
                 ContainerEdits.check(block, change.after) { x, y, z ->
                     x shr 4 == id.x && z shr 4 == id.z &&
                         (x and 15) in clip.x1..clip.x2 && (z and 15) in clip.z1..clip.z2 &&
                         !guards.isProtected(target, x, y, z)
                 }?.let { error(it) }
+                if (batch.claimsOnly) {
+                    if (!write) return
+                    try {
+                        if (undo) checkNotNull(tileEdits[index]).undo(block, checkNotNull(history))
+                        else {
+                            val state = referenceTiles?.getNow(null)?.get(index)
+                            check((state != null) == (change.after.material in tileTypes)) { "reference_block_entity" }
+                            val edit = ClaimsTile.capture(block, change, state)
+                            tileEdits[index] = edit
+                            edit.apply(block, checkNotNull(history))
+                        }
+                    } catch (failure: LinkageError) {
+                        throw IllegalStateException("Ошибка API блоков с данными", failure)
+                    }
+                    return
+                }
                 if (!write) {
                     ContainerEdits.capture(block)?.let {
                         val hash = ContainerEdits.fingerprint(it)

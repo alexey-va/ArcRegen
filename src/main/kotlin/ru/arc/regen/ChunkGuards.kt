@@ -66,7 +66,8 @@ class ChunkGuards internal constructor(private val lands: ClaimGuard, private va
 
     fun claimRejection(
         world: World, x: Int, z: Int, claimRadius: Int, requireLands: Boolean = false, requireWorldGuard: Boolean = false,
-    ): String? = readClaims(world, x, z, claimRadius, requireLands, requireWorldGuard, withFingerprint = false).blockingReason()
+        bufferRegions: Boolean = false,
+    ): String? = readClaims(world, x, z, claimRadius, requireLands, requireWorldGuard, false, bufferRegions).blockingReason()
 
     fun claimStatus(
         world: World, x: Int, z: Int, claimRadius: Int, requireLands: Boolean, requireWorldGuard: Boolean,
@@ -107,13 +108,13 @@ class ChunkGuards internal constructor(private val lands: ClaimGuard, private va
 
     private fun readClaims(
         world: World, x: Int, z: Int, claimRadius: Int, requireLands: Boolean, requireWorldGuard: Boolean,
-        withFingerprint: Boolean,
+        withFingerprint: Boolean, bufferRegions: Boolean = false,
     ): ClaimStatus {
         if (!Bukkit.isPrimaryThread()) return ClaimStatus(rejection = "off_thread")
         if (claimRadius !in 0..8) return ClaimStatus(rejection = "invalid_claim_radius")
         val land = lands.status(world, x, z, claimRadius, requireLands, withFingerprint)
         if (!withFingerprint && (land.rejection != null || land.claimed)) return land
-        val regions = worldGuard.status(world, x, z, 0, requireWorldGuard, withFingerprint)
+        val regions = worldGuard.status(world, x, z, if (bufferRegions) claimRadius else 0, requireWorldGuard, withFingerprint)
         return ClaimStatus(
             rejection = land.rejection ?: regions.rejection,
             lands = land.lands,
@@ -126,24 +127,29 @@ class ChunkGuards internal constructor(private val lands: ClaimGuard, private va
         chunk: Chunk, playerRadius: Int, claimRadius: Int, requireLands: Boolean = false, requireWorldGuard: Boolean = false,
         allowContainers: Boolean = false, actor: UUID? = null, allowedClaims: ClaimStatus? = null,
         preserved: Set<Int>? = null, allowedEntities: Set<EntityType> = emptySet(),
+        claimsOnly: Boolean = false,
         acceptChangedTiles: ((Set<Int>) -> Boolean)? = null,
     ): String? {
         if (!Bukkit.isPrimaryThread()) return "off_thread"
         return protectionRead("chunk_unavailable") {
-            // Only a force request holds a claim snapshot. It edits terrain regardless
-            // of non-player entities, including ones entering mid-write or mid-rollback.
+            // Only force can approve a claim snapshot. A claims-only retry must use
+            // live, unapproved claims even when checking compensation.
             val force = allowedClaims != null
-            if (!chunk.isLoaded || (!force && !chunk.isEntitiesLoaded)) return "chunk_unavailable"
+            if (claimsOnly && (force || actor != null)) return "claims_changed"
+            if (!chunk.isLoaded || (!force && !claimsOnly && !chunk.isEntitiesLoaded)) return "chunk_unavailable"
             val world = chunk.world
             val x = chunk.x
             val z = chunk.z
+            val radius = if (claimsOnly) 0 else playerRadius
             if (world.players.any { player ->
                     if (actor != null && player.uniqueId == actor) return@any false
                     val location = player.location
-                    abs((location.blockX shr 4).toLong() - x) <= playerRadius &&
-                        abs((location.blockZ shr 4).toLong() - z) <= playerRadius
+                    abs((location.blockX shr 4).toLong() - x) <= radius &&
+                        abs((location.blockZ shr 4).toLong() - z) <= radius
                 }
             ) return "player_nearby"
+            // This exception is deliberately disjoint from force. No claim may be approved.
+            if (claimsOnly) return claimRejection(world, x, z, claimRadius, requireLands, requireWorldGuard, bufferRegions = true)
             readClaims(world, x, z, claimRadius, requireLands, requireWorldGuard, allowedClaims != null)
                 .blockingReason(allowedClaims)?.let { return it }
             if (allowedClaims != null && preserved != null) {
@@ -349,12 +355,12 @@ private class WorldGuardClaims : ClaimGuard {
     override fun status(world: World, x: Int, z: Int, radius: Int, required: Boolean, withFingerprint: Boolean): ClaimStatus {
         val regions = WorldGuard.getInstance().platform.regionContainer.get(BukkitAdapter.adapt(world))
             ?: return ClaimStatus(rejection = "worldguard_unavailable")
-        val minX = x shl 4
-        val minZ = z shl 4
+        val minX = (x - radius) shl 4
+        val minZ = (z - radius) shl 4
         val volume = ProtectedCuboidRegion(
             "arcregen_query",
             BlockVector3.at(minX, world.minHeight, minZ),
-            BlockVector3.at(minX + 15, world.maxHeight - 1, minZ + 15),
+            BlockVector3.at(((x + radius) shl 4) + 15, world.maxHeight - 1, ((z + radius) shl 4) + 15),
         )
         val overlaps = regions.getApplicableRegions(volume, RegionQuery.QueryOption.NONE)
         if (overlaps.size() == 0) return ClaimStatus()

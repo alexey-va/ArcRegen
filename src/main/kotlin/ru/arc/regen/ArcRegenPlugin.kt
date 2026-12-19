@@ -140,7 +140,7 @@ class ArcRegenPlugin : JavaPlugin() {
             }
             "queue" -> {
                 check(sender is ConsoleCommandSender) { "Очередью управляет консоль сервера" }
-                state.worldQueue.command(args, command.allowedEntities, reply)
+                state.worldQueue.command(args, command.allowedEntities, command.claimsOnly, reply)
             }
             "status" -> {
                 if (sender is Player) {
@@ -232,6 +232,7 @@ class ArcRegenPlugin : JavaPlugin() {
                 reply("/arcregen debug — состояние записи в CoreProtect")
                 reply("/arcregen check <мир> <X> <Z> — по блоку")
                 reply("/arcregen queue status — очередь восстановления")
+                reply("/arcregen queue resume <мир> <номер> $CLAIMS_ONLY — только отложенные, с защитой приватов и буфера")
                 reply("/arcregen reload — перечитать скорость разовой очереди из config.yml")
             }
         }

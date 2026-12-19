@@ -4,6 +4,7 @@ import org.bukkit.entity.EntityType
 import org.bukkit.entity.Player
 
 internal val CONFIRM_COMMAND = Regex("/arcregen apply [0-9a-f]{12}( --force)?")
+internal const val CLAIMS_ONLY = "--claims-only"
 
 // Each flag names exactly one entity type. Do not infer permission for a whole
 // Bukkit interface (for example Vehicle also includes pigs and chest minecarts).
@@ -30,8 +31,11 @@ internal fun suggestions(args: Array<out String>, canForce: Boolean): List<Strin
     val choices = when {
         args.size <= 1 -> listOf("r", "radius", "check", "preview", "area", "region", "apply", "status", "debug", "cancel", "queue", "reload", "help")
         args[0] == "queue" && args.size == 2 -> listOf("status", "fill", "pause", "resume")
-        args.size >= 5 && args[0] == "queue" && args[1] == "resume" ->
-            queueEntityFlags.keys.filterNot { it in args.dropLast(1) }
+        args.size >= 5 && args[0] == "queue" && args[1] == "resume" -> when {
+            args.size == 5 -> queueEntityFlags.keys + CLAIMS_ONLY
+            CLAIMS_ONLY in args -> emptyList()
+            else -> queueEntityFlags.keys.filterNot { it in args.dropLast(1) }
+        }
         args[0] in listOf("r", "radius") && args.size == 2 -> listOf("0", "1", "2", "3", "5", "10", "15")
         args[0] in listOf("r", "radius") && args.size in listOf(3, 6, 7) ->
             if (canForce) listOf("--force", "--now") else listOf("--now")
@@ -76,6 +80,7 @@ internal fun Player.mayRestore(force: Boolean) = hasPermission(ADMIN) && (!force
 internal data class RegenCommand(
     val action: String, val args: List<String>, val force: Boolean, val now: Boolean,
     val allowedEntities: Set<EntityType> = emptySet(),
+    val claimsOnly: Boolean = false,
 ) {
     companion object {
         fun parsePlayer(input: Array<out String>, label: String = "regen"): RegenCommand {
@@ -107,8 +112,12 @@ internal data class RegenCommand(
             val flags = input.filter { it.startsWith("--") }
             if (action == "queue" && input.getOrNull(1).equals("resume", true) && flags.isNotEmpty()) {
                 require(input.size == 4 + flags.size && input.drop(4) == flags) {
-                    "/arcregen queue resume <мир> <номер> [--allow-…]"
+                    "/arcregen queue resume <мир> <номер> [--allow-… | $CLAIMS_ONLY]"
                 }
+                if (flags.singleOrNull() == CLAIMS_ONLY) {
+                    return RegenCommand(action, input.take(4), force = false, now = false, claimsOnly = true)
+                }
+                require(CLAIMS_ONLY !in flags) { "$CLAIMS_ONLY используется отдельно" }
                 val allowed = flags.map { requireNotNull(queueEntityFlags[it]) { "Неизвестный флаг очереди $it" } }.toSet()
                 require(allowed.size == flags.size) { "Не повторяйте флаги очереди" }
                 return RegenCommand(action, input.take(4), force = false, now = false, allowedEntities = allowed)

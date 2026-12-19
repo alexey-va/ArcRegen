@@ -83,9 +83,10 @@ data class TerrainDiff(
             before: ChunkSnapshot, source: ChunkSnapshot, bottom: Int, top: Int,
             settings: RegenSettings, clip: Clip = Clip(), expireContainers: Boolean = false,
             preserved: Set<Int> = emptySet(), tileTypes: Set<Material> = emptySet(), force: Boolean = false,
-            queued: Boolean = false,
+            queued: Boolean = false, claimsOnly: Boolean = false,
         ): TerrainDiff {
             require(before.x == source.x && before.z == source.z && bottom < top && bottom % 4 == 0 && top % 4 == 0)
+            require(!claimsOnly || (queued && !force && tileTypes.isNotEmpty()))
             val blocks = mutableListOf<Change<BlockData>>()
             val biomes = mutableListOf<Change<Biome>>()
             val containers = mutableListOf<Change<BlockData>>()
@@ -103,6 +104,13 @@ data class TerrainDiff(
                 val key = tileKey(x, y, z)
                 val from = a.material
                 val to = b.material
+                // A confirmed retry can cover the full height. Keep the same tick budget,
+                // ticket and reverse-order compensation. All block entities go last, outside FAWE.
+                if (claimsOnly) {
+                    val changes = if (from in tileTypes || to in tileTypes) containers else blocks
+                    changes.add(Change(x, y, z, a, b))
+                    continue
+                }
                 val sign = SignEdits.isSign(from)
                 val oldTile = from in tileTypes && !(expireContainers && ContainerEdits.isContainer(from)) && !(force && sign)
                 val newTile = to in tileTypes && !(expireContainers && ContainerEdits.isContainer(to))
@@ -134,8 +142,8 @@ data class TerrainDiff(
                     if (old.key != fresh.key) {
                         // Equal block states bypass the diff above. Only inspect the
                         // 64 positions of a biome cell which would otherwise be changed.
-                        if (tileTypes.isNotEmpty() && (hasTile(before, x, y, z, tileTypes) || hasTile(source, x, y, z, tileTypes))) continue
-                        check(biomes.size < settings.maxBiomes) { "biome_change_limit" }
+                        if (!claimsOnly && tileTypes.isNotEmpty() && (hasTile(before, x, y, z, tileTypes) || hasTile(source, x, y, z, tileTypes))) continue
+                        check(claimsOnly || biomes.size < settings.maxBiomes) { "biome_change_limit" }
                         biomes.add(Change(x, y, z, old, fresh))
                     }
                 }

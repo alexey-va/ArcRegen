@@ -71,6 +71,26 @@ class RegenCommandTest : FunSpec({
         }
     }
 
+    test("claims-only is a single explicit console queue option after the ID") {
+        fun parse(input: String) = RegenCommand.parse(input.split(' ').toTypedArray())
+        val resume = "queue resume vanilla token"
+        parse(resume).claimsOnly shouldBe false
+        val cmd = parse("$resume --claims-only")
+        cmd.claimsOnly shouldBe true
+        cmd.force shouldBe false
+        cmd.args shouldBe resume.split(' ')
+        cmd.allowedEntities shouldBe emptySet()
+        suggestions(arrayOf("queue", "resume", "vanilla", "token", "--cl"), false) shouldBe listOf("--claims-only")
+        suggestions(arrayOf("queue", "resume", "vanilla", "token", "--claims-only", ""), true) shouldBe emptyList()
+        for (invalid in listOf(
+            "queue resume vanilla --claims-only", "$resume --claims-only --force", "$resume --allow-pigs --claims-only",
+            "$resume --claims-only --claims-only", "$resume --claims-only extra",
+        )) shouldThrow<IllegalArgumentException> { parse(invalid) }
+        for (other in listOf("queue fill vanilla", "queue rebuild vanilla token", "radius 0", "apply token")) {
+            shouldThrow<IllegalStateException> { parse("$other --claims-only") }
+        }
+    }
+
     test("force and immediate are distinct modes and can never be combined") {
         for (label in listOf("r", "radius", "R")) {
             val parsed = RegenCommand.parse(arrayOf(label, "2", "--force"))

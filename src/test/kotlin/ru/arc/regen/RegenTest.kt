@@ -213,6 +213,16 @@ class RegenTest : FunSpec({
 
             // A newly generated reference can have a nest in BlockData and an empty tile list.
             val nest = image(false, Material.BEE_NEST)
+            val retry = TerrainDiff.compare(image(true, Material.SCULK_SENSOR), nest, -4, 0,
+                config().copy(maxBlocks = 1, maxBiomes = 0), tileTypes = setOf(Material.SCULK_SENSOR, Material.BEE_NEST),
+                queued = true, claimsOnly = true)
+            retry.containers.single().before.material shouldBe Material.SCULK_SENSOR
+            retry.containers.single().after.material shouldBe Material.BEE_NEST
+            retry.blocks shouldBe diff.blocks.takeLast(1)
+            retry.biomes shouldBe diff.biomes
+            shouldThrow<IllegalArgumentException> {
+                TerrainDiff.compare(a, nest, -4, 0, config(), tileTypes = setOf(Material.BEE_NEST), claimsOnly = true)
+            }
             val tiles = setOf(Material.BEE_NEST, Material.BELL, Material.CHEST, Material.OAK_SIGN)
             val forced = TerrainDiff.compare(a, nest, -4, 0, config(), tileTypes = tiles, force = true)
             forced.blocks shouldBe diff.blocks.takeLast(1)

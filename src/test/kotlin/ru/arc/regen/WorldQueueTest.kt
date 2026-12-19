@@ -24,6 +24,63 @@ import java.util.logging.Logger
 import kotlin.io.path.createTempDirectory
 
 class WorldQueueTest : FunSpec({
+    test("claims-only requires a confirmed retry and never expands the mask or survives a restart") {
+        withQueue {
+            val args = listOf("queue", "resume", "vanilla", legacy.id)
+            val partial = legacy.advance(0, QueueResult.DEFERRED).advance(1, QueueResult.CHANGED)
+            store.write(partial)
+            session {
+                shouldThrow<IllegalArgumentException> { command(args, onlyClaims = true) {} }
+                tick()
+                issued shouldBe emptyList()
+            }
+            val last = partial.advance(2, QueueResult.DEFERRED).advance(0, QueueResult.SKIPPED)
+                .advance(2, QueueResult.SKIPPED)
+            store.write(last)
+            session {
+                shouldThrow<IllegalArgumentException> { command(args.dropLast(1) + "other", onlyClaims = true) {} }
+                shouldThrow<IllegalArgumentException> { command(args, setOf(EntityType.PIG), true) {} }
+                command(args, onlyClaims = true) {}
+                flush()
+                status().contains(CLAIMS_ONLY) shouldBe true
+                saved().running shouldBe false
+                tick()
+                complete(QueueResult.WAIT_FOR_PLAYER)
+                status().contains("выхода игрока") shouldBe true
+                saved().next() shouldBe 0
+                tick()
+                complete(QueueResult.CHANGED)
+                flush()
+                pause()
+                flush()
+                status().contains(CLAIMS_ONLY) shouldBe false
+                command(args, onlyClaims = true) {}
+                flush()
+            }
+            session {
+                status().contains(CLAIMS_ONLY) shouldBe false
+                saved().running shouldBe false
+                tick()
+                issued shouldBe listOf(0, 0)
+                resume()
+                flush()
+                tick()
+                complete(QueueResult.DEFERRED)
+                flush()
+                saved().remaining shouldBe 1
+                command(args, onlyClaims = true) {}
+                flush()
+                tick()
+                complete(QueueResult.CHANGED)
+                flush()
+                status().contains(CLAIMS_ONLY) shouldBe false
+            }
+            issued shouldBe listOf(0, 0, 2, 2)
+            claimsOnlyRuns shouldBe listOf(true, true, false, true)
+            saved().remaining shouldBe 0
+        }
+    }
+
     test("only the confirmed run gets the selected entity exceptions, including its retry") {
         withQueue {
             val types = setOf(EntityType.PIG, EntityType.CHEST_MINECART)
@@ -578,13 +635,15 @@ private class QueueFixture(target: UUID, reference: UUID) {
     val issued = mutableListOf<Int>()
     val budgets = mutableListOf<Long>()
     val exceptions = mutableListOf<Set<EntityType>>()
+    val claimsOnlyRuns = mutableListOf<Boolean>()
     private lateinit var completion: (QueueResult) -> Unit
     val engine = mockk<RegenEngine>(relaxed = true) {
         every { writeBlocker } returns null
-        every { queued(any(), any(), any(), any(), any()) } answers {
+        every { queued(any(), any(), any(), any(), any(), any()) } answers {
             issued.add(secondArg())
             budgets.add(thirdArg<QueueSpeed>().tickNanos)
             exceptions.add(arg(3))
+            claimsOnlyRuns.add(arg(4))
             completion = lastArg()
         }
     }

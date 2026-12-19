@@ -62,7 +62,7 @@ internal data class QueuePlan(
 
     fun advance(index: Int, result: QueueResult): QueuePlan {
         check(index == next())
-        if (result == QueueResult.HALT) return this
+        if (result == QueueResult.HALT || result == QueueResult.WAIT_FOR_PLAYER) return this
         val retry = index < cursor
         if (retry && (result == QueueResult.DEFERRED || result == QueueResult.SKIPPED)) {
             return copy(retryFrom = index + 1)
@@ -80,7 +80,7 @@ internal data class QueuePlan(
     }
 }
 
-internal enum class QueueResult { CHANGED, UNCHANGED, SKIPPED, DEFERRED, HALT }
+internal enum class QueueResult { CHANGED, UNCHANGED, SKIPPED, DEFERRED, WAIT_FOR_PLAYER, HALT }
 
 internal fun whollyInside(x: Int, z: Int, cx: Double, cz: Double, size: Double): Boolean {
     val radius = size / 2
