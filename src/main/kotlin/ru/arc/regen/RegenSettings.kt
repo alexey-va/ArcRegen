@@ -25,8 +25,23 @@ data class RegenSettings(
     val requireWorldGuard: Boolean,
     val blockProviders: Set<String>,
     val adaptiveQueue: Boolean = false,
+    val queueBudgetMs: Int? = null,
+    val queuePrefetch: Int = 4,
 ) {
     fun rule(world: World) = rules.singleOrNull { it.target == world.name || it.target == world.key.toString() }
+
+    internal fun queueSpeed() = QueueSpeed(interval, adaptiveQueue,
+        queueBudgetMs?.times(1_000_000L) ?: if (adaptiveQueue) 10_000_000L else tickNanos,
+        if (adaptiveQueue) queuePrefetch else 0)
+
+    internal fun reloadedSpeed(config: FileConfiguration): QueueSpeed {
+        val next = read(config)
+        require(copy(interval = next.interval, adaptiveQueue = next.adaptiveQueue,
+            queueBudgetMs = next.queueBudgetMs, queuePrefetch = next.queuePrefetch) == next) {
+            "Изменены другие настройки. Через reload можно менять только скорость разовой очереди"
+        }
+        return next.queueSpeed()
+    }
 
     companion object {
         fun read(config: FileConfiguration): RegenSettings {
@@ -72,7 +87,9 @@ data class RegenSettings(
                 number("queue-interval-ticks", 40, 20..72000).toLong(), number("max-block-changes", 8192, 1..65536),
                 number("max-biome-changes", 64, 0..4096), number("tick-budget-ms", 2, 1..10) * 1_000_000L,
                 flag("allow-legacy-iris"), flag("bound-worlds-only") || managed, flag("console-only"),
-                managed, flag("require-lands"), flag("require-worldguard"), required, flag("adaptive-queue"))
+                managed, flag("require-lands"), flag("require-worldguard"), required, flag("adaptive-queue"),
+                if (config.contains("queue-tick-budget-ms")) number("queue-tick-budget-ms", 10, 1..10) else null,
+                number("queue-prefetch", 4, 0..8))
         }
     }
 }

@@ -1,5 +1,11 @@
 package ru.arc.regen
 
+/** Captured once per admitted chunk, including all of its writes and any compensation. */
+internal data class QueueSpeed(val interval: Long, val adaptive: Boolean, val tickNanos: Long, val prefetch: Int) {
+    fun description() = "интервал=$interval т., режим=" + (if (adaptive) "адаптивный" else "фиксированный") +
+        ", бюджет=${tickNanos / 1_000_000} мс, предзагрузка=$prefetch"
+}
+
 /** One sample per poll. Missed starts never build up credit for a burst. */
 internal class QueuePace(private val base: Long, private val adaptive: Boolean) {
     val pollTicks = if (adaptive) 1L else base

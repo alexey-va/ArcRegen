@@ -23,6 +23,57 @@ import java.util.logging.Logger
 import kotlin.io.path.createTempDirectory
 
 class WorldQueueTest : FunSpec({
+    test("reload takes effect at the next admission without restarting the current job or changing a pause") {
+        withQueue {
+            store.write(legacy.copy(running = true))
+            session(adaptive = true) {
+                val config = root.resolve("config.yml")
+                val binding = "managed-vanilla: true\nworlds: [{target: vanilla, reference: reference, inactivity-hours: 720}]\n"
+                fun reload(values: String): String {
+                    Files.writeString(config, binding + values)
+                    val replies = mutableListOf<String>()
+                    reloadSpeed(settings, replies::add)
+                    flush()
+                    return replies.single()
+                }
+                repeat(40) { poll() }
+                issued shouldBe listOf(0)
+                budgets shouldBe listOf(10_000_000L)
+                every { engine.busy } returns true
+                reload("queue-interval-ticks: 20\nqueue-tick-budget-ms: 3").contains("фиксированный") shouldBe true
+                for (bad in listOf("queue-tick-budget-ms: 0", "claim-radius: 0", "adaptive-queue: [")) {
+                    reload(bad).startsWith("Скорость не изменена") shouldBe true
+                    status().contains("бюджет=3 мс") shouldBe true
+                }
+                repeat(20) { poll() }
+                issued shouldBe listOf(0)
+                complete(QueueResult.CHANGED)
+                every { engine.busy } returns false
+                repeat(19) { poll() }
+                issued shouldBe listOf(0)
+                poll()
+                issued shouldBe listOf(0, 1)
+                budgets shouldBe listOf(10_000_000L, 3_000_000L)
+                complete(QueueResult.UNCHANGED)
+                pause()
+                flush()
+                val paused = saved()
+                reload("adaptive-queue: true\nqueue-prefetch: 8").contains("предзагрузка=8") shouldBe true
+                repeat(520) { poll() }
+                saved() shouldBe paused
+                paused.running shouldBe false
+                paused.id shouldBe legacy.id
+                paused.next() shouldBe 2
+                resume()
+                flush()
+                repeat(40) { poll() }
+                issued shouldBe listOf(0, 1, 2)
+                budgets.last() shouldBe 10_000_000L
+                complete(QueueResult.CHANGED)
+            }
+        }
+    }
+
     test("CoreProtect pressure waits without advancing or losing the confirmed queue") {
         withQueue {
             store.write(legacy.copy(running = true))
@@ -424,11 +475,13 @@ private class QueueFixture(target: UUID, reference: UUID) {
     val legacy = QueuePlan(target, reference, 555L, listOf(SavedRegion(0, 0, BitSet().apply { set(0, 3) })),
         0, 0, 0, 3, guardKey = queueGuardKey(settings, false, false, "1.21.11"))
     val issued = mutableListOf<Int>()
+    val budgets = mutableListOf<Long>()
     private lateinit var completion: (QueueResult) -> Unit
     val engine = mockk<RegenEngine>(relaxed = true) {
         every { writeBlocker } returns null
         every { queued(any(), any(), any(), any()) } answers {
             issued.add(secondArg())
+            budgets.add(thirdArg<QueueSpeed>().tickNanos)
             completion = lastArg()
         }
     }

@@ -123,6 +123,9 @@ class RegenCommandTest : FunSpec({
         playerSuggestions(arrayOf("sta"), true) shouldBe listOf("status")
         playerSuggestions(arrayOf("deb"), false) shouldBe listOf("debug")
         suggestions(arrayOf("deb"), true) shouldBe listOf("debug")
+        suggestions(arrayOf("rel"), true) shouldBe listOf("reload")
+        playerSuggestions(arrayOf("rel"), true) shouldBe emptyList()
+        shouldThrow<IllegalArgumentException> { RegenCommand.parse(arrayOf("reload", "--force")) }
         playerSuggestions(arrayOf("debug", ""), true) shouldBe emptyList()
         playerSuggestions(arrayOf("ca"), true) shouldBe listOf("cancel")
         playerSuggestions(arrayOf("pre"), true) shouldBe emptyList<String>()

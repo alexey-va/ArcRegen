@@ -81,8 +81,7 @@ internal class RegenActivity(
                         }
                         tasks.runTimer(settings.interval, settings.interval, ::scan)
                         if (settings.managedVanilla) {
-                            val poll = worldQueue.pollTicks
-                            tasks.runTimer(poll, poll) { if (ready) worldQueue.tick() }
+                            tasks.runTimer(1L, 1L) { if (ready) worldQueue.poll() }
                         }
                     }
                     fun markReady() {

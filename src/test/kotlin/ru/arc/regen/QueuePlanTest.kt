@@ -28,13 +28,21 @@ class QueuePlanTest : FunSpec({
 
     test("a read hint follows the filtered mask, never retries or crosses a region boundary") {
         val p = plan()
-        p.following(0) shouldBe p.chunk(1023)
-        p.following(1023) shouldBe null
+        p.following(0, 4) shouldBe listOf(p.chunk(1023))
+        p.following(1023, 4) shouldBe emptyList()
         p.next() shouldBe 0
         val advanced = p.advance(0, QueueResult.DEFERRED)
-        advanced.following(0) shouldBe null
+        advanced.following(0, 4) shouldBe emptyList()
         advanced.next() shouldBe 1023
-        advanced.following(1023) shouldBe null
+        advanced.following(1023, 4) shouldBe emptyList()
+    }
+
+    test("read ahead stops at the requested bound, skips holes and can be disabled") {
+        val p = plan().copy(regions = listOf(region(0, 0, 0, 1, 5, 6, 8, 11)), total = 6)
+        p.following(0, 0) shouldBe emptyList()
+        p.following(0, 4) shouldBe listOf(1, 5, 6, 8).map(p::chunk)
+        p.following(6, 8) shouldBe listOf(8, 11).map(p::chunk)
+        p.next() shouldBe 0
     }
 
     test("whole columns must fit both fractional borders, including the negative edge") {

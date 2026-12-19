@@ -50,7 +50,21 @@ internal class RegenEngine(
     private val worker = BoundedAsyncExecutor("arcregen-compare", capacity = 1)
     // A verification step can be a single cheap read. Let the tick budget, not a
     // 256-position ceiling, pace large diffs. Writes still have their own batch cap.
-    private val queue = BudgetedTaskQueue(scope, maximumSteps = 4096, maximumNanos = settings.tickNanos, maximumPending = 1)
+    private var budgetNanos = settings.tickNanos
+    private var queue = nativeQueue(budgetNanos)
+    private fun nativeQueue(nanos: Long) =
+        BudgetedTaskQueue(scope, maximumSteps = 4096, maximumNanos = nanos, maximumPending = 1)
+
+    // ArcCore fixes the allowance at construction. Only switch between batches, never
+    // while a step is parked on a chunk, comparing snapshots, writing or undoing.
+    private fun useBudget(nanos: Long) {
+        if (budgetNanos == nanos) return
+        check(!busy)
+        val next = nativeQueue(nanos)
+        queue.close()
+        queue = next
+        budgetNanos = nanos
+    }
     // Build on the owning thread. The comparison worker only needs an immutable type lookup.
     private val tileTypes = Material.entries.filterTo(java.util.EnumSet.noneOf(Material::class.java)) {
         !it.name.startsWith("LEGACY_") && it.isBlock && protectionRead(true) { it.createBlockData().createBlockState() is TileState }
@@ -185,20 +199,26 @@ internal class RegenEngine(
             else guards.claimRejection(target, x, z, settings.claimRadius, settings.requireLands, settings.requireWorldGuard)
         }
 
-    fun inspect(filter: QueueFilter): CompletableFuture<Unit> = queue.submit({ !closed }, filter::step)
+    fun inspect(filter: QueueFilter): CompletableFuture<Unit> {
+        useBudget(settings.tickNanos)
+        return queue.submit({ !closed }, filter::step)
+    }
 
-    private var preload: CompletableFuture<*>? = null
+    private val preloads = mutableMapOf<ChunkId, CompletableFuture<*>>()
 
-    fun queued(plan: QueuePlan, index: Int, following: ChunkId?, complete: (QueueResult) -> Unit) {
+    fun queued(plan: QueuePlan, index: Int, speed: QueueSpeed, complete: (QueueResult) -> Unit) {
         val id = plan.chunk(index)
         val selection = Selection(plan.target, plan.reference, RegenArea.chunk(id.x, id.z))
-        start(Batch(selection, null, null, {}, queuedAt = plan.created, following = following, completion = complete))
-        if (settings.adaptiveQueue) pumpQueue()
+        val sameBudget = budgetNanos == speed.tickNanos
+        start(Batch(selection, null, null, {}, queuedAt = plan.created, speed = speed,
+            following = plan.following(index, speed.prefetch), completion = complete))
+        // A replacement must wait for the next tick to avoid spending a second allowance.
+        if (speed.adaptive && sameBudget) pumpQueue()
     }
 
     // Both the scheduler and this poll spend the same per-tick allowance. Never run two writers.
     fun pumpQueue() {
-        if (queueBusy) queue.drainAvailable { Bukkit.getCurrentTick().toLong() }
+        if (active?.speed?.adaptive == true) queue.drainAvailable { Bukkit.getCurrentTick().toLong() }
     }
 
     fun pauseQueue() {
@@ -218,6 +238,7 @@ internal class RegenEngine(
         check(!closed && !busy) { "Выполняется другое задание. /arcregen status" }
         batch.checkAuthority()
         if (!batch.previewOnly && batch.queuedAt == null) writeBlocker?.let { error(it) }
+        useBudget(batch.speed?.tickNanos ?: settings.tickNanos)
         if (batch.owner != null) pending.drop(batch.owner)
         if (batch.selection.force && !batch.previewOnly) {
             plugin.logger.info("Force confirmed by ${batch.owner} for ${batch.target.name} ${batch.selection.area.label}, chunks=${batch.total}")
@@ -249,7 +270,8 @@ internal class RegenEngine(
     private inner class Batch(
         val selection: Selection, val owner: String?, val proof: Preview?, val reply: (String) -> Unit,
         immediate: Boolean = false, val repeatCommand: String? = null,
-        val queuedAt: Long? = null, val following: ChunkId? = null, val completion: ((QueueResult) -> Unit)? = null,
+        val queuedAt: Long? = null, val speed: QueueSpeed? = null, val following: List<ChunkId> = emptyList(),
+        val completion: ((QueueResult) -> Unit)? = null,
     ) {
         val actor = when (owner) {
             null, "console", "remote-console" -> null
@@ -436,6 +458,7 @@ internal class RegenEngine(
             if (it.written > it.reverted) plugin.logger.warning("Server stopping during restore of ${it.id}, pending changes=${it.written - it.reverted}")
         }
         queue.close()
+        preloads.clear()
         active = null
         tickets.close()
         return worker.closeAsync()
@@ -473,6 +496,7 @@ internal class RegenEngine(
         var result: TerrainDiff? = null
         var digest: String? = null
         private var loading: CompletableFuture<Chunk>? = null
+        private var nextHint = 0
         private var destination: Chunk? = null
         private var comparing: CompletableFuture<Pair<TerrainDiff, String>>? = null
         private var verified = 0
@@ -602,7 +626,12 @@ internal class RegenEngine(
                     references.validate(target, source)
                     terrain.validate(target, source)
                     requestTarget()
-                    batch.following?.let { prefetch(it) }
+                    if (batch.following.isNotEmpty()) preloads.values.removeIf { it.isDone }
+                }
+                // Let the shared clock run between hints, especially with a wide claim buffer.
+                if (nextHint < batch.following.size && preloads.size < checkNotNull(batch.speed).prefetch) {
+                    prefetch(batch.following[nextHint++])
+                    return false
                 }
                 destination = loadedTarget() ?: return false
                 if (batch.selection.force) preserved = guards.preserved(checkNotNull(destination), expireContainers)
@@ -633,7 +662,7 @@ internal class RegenEngine(
                 val detailed = batch.owner != null && !batch.quickForce && (batch.proof != null || batch.previewOnly)
                 // Capture the reference on its Paper callback, then compare the two immutable
                 // snapshots directly on the worker without another main-thread round trip.
-                comparing = readReference(source, id.x, id.z, force, includeContainers, queued && settings.adaptiveQueue) {
+                comparing = readReference(source, id.x, id.z, force, includeContainers, batch.speed?.adaptive == true) {
                     !closed && active === batch && batch.current === this && work?.isDone == false &&
                         Bukkit.getWorld(batch.selection.source) === source
                 }.thenCompose { ref ->
@@ -735,24 +764,25 @@ internal class RegenEngine(
                 checkInactivity()
             }
             if (batch.owner == null && batch.queuedAt == null) check(target.isChunkLoaded(id.x, id.z)) { "chunk_unavailable" }
-            loading = if (batch.queuedAt != null && settings.adaptiveQueue && target.isChunkLoaded(id.x, id.z)) {
+            loading = if (batch.speed?.adaptive == true && target.isChunkLoaded(id.x, id.z)) {
                 CompletableFuture.completedFuture(target.getChunkAt(id.x, id.z, false))
             } else target.getChunkAtAsync(id.x, id.z, false)
         }
 
-        // Warm at most one pair. No snapshots, approval, player-world generation or plugin tickets.
+        // Warm only bounded read hints. No snapshots, approval, player-world generation or plugin tickets.
         // Paper can release both chunks immediately. The next job repeats all live checks.
         private fun prefetch(next: ChunkId) {
-            if (preload?.isDone == false) return
+            if (next in preloads || target.isChunkLoaded(next.x, next.z) && source.isChunkLoaded(next.x, next.z)) return
             if (!insideQueueBorder(target, next.x, next.z) || !insideQueueBorder(source, next.x, next.z)) return
             if (!wilderness.unchangedSince(next, checkNotNull(batch.queuedAt))) return
             if (guards.claimRejection(target, next.x, next.z, settings.claimRadius,
                     settings.requireLands, settings.requireWorldGuard) != null) return
-            preload = target.getChunkAtAsync(next.x, next.z, false).thenCompose { chunk ->
+            preloads[next] = target.getChunkAtAsync(next.x, next.z, false).thenCompose { chunk ->
                 if (!Bukkit.isPrimaryThread() || closed || interrupted || active !== batch || batch.cancelled ||
                     batch.current !== this || chunk == null || chunk.world !== target || !chunk.isLoaded ||
                     chunk.x != next.x || chunk.z != next.z || Bukkit.getWorld(next.world) !== target ||
                     Bukkit.getWorld(batch.selection.source) !== source || source.players.isNotEmpty() ||
+                    !insideQueueBorder(target, next.x, next.z) || !insideQueueBorder(source, next.x, next.z) ||
                     !wilderness.unchangedSince(next, batch.queuedAt) || !providersReady() ||
                     guards.rejection(chunk, settings.playerRadius, settings.claimRadius, settings.requireLands,
                         settings.requireWorldGuard) != null) CompletableFuture.completedFuture(null)

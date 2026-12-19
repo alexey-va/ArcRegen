@@ -17,11 +17,18 @@
 worlds: []
 player-radius: 2
 claim-radius: 2
+# For a confirmed vanilla pass use "arcregen reload" from the server console after
+# changing queue-interval-ticks, adaptive-queue, queue-tick-budget-ms or queue-prefetch.
+# The normal inactivity scanner uses the interval at startup (20..72000 ticks).
 queue-interval-ticks: 40
 # Allow a confirmed vanilla queue to start up to one chunk per tick (up to 40x).
 # The adaptive queue slows under load and stops new work below 15 TPS or above 65 ms per tick.
-# This never changes the regular inactivity scan or the work budget per tick.
 adaptive-queue: false
+# Per-tick work budget for a confirmed pass only (1..10 ms). If omitted, use
+# 10 ms in adaptive mode and tick-budget-ms in fixed mode.
+# queue-tick-budget-ms: 10
+# Read ahead this many chunk pairs at high adaptive speed (0..8). Zero disables it.
+queue-prefetch: 4
 max-block-changes: 8192
 max-biome-changes: 64
 tick-budget-ms: 2

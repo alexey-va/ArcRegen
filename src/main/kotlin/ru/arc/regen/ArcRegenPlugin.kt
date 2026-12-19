@@ -95,7 +95,7 @@ class ArcRegenPlugin : JavaPlugin() {
                         return@setExecutor true
                     }
                     check(state.ready && activity === state) { "Дождитесь загрузки ArcRegen" }
-                    handle(sender, label, args, settings, state, ::reply)
+                    handle(sender, label, args, configured, state, ::reply)
                 } catch (failure: Exception) {
                     if (failure.cause != null) logger.log(Level.WARNING, "Command failed", failure)
                     reply(failure.message ?: "Не удалось выполнить команду")
@@ -109,8 +109,9 @@ class ArcRegenPlugin : JavaPlugin() {
     }
 
     private fun handle(
-        sender: CommandSender, label: String, input: Array<out String>, settings: RegenSettings, state: RegenActivity, reply: (String) -> Unit,
+        sender: CommandSender, label: String, input: Array<out String>, configured: RegenSettings, state: RegenActivity, reply: (String) -> Unit,
     ) {
+        val settings = state.settings
         val command = if (sender is Player) RegenCommand.parsePlayer(input, label) else RegenCommand.parse(input)
         val args = command.args
         val owner = when (sender) {
@@ -130,6 +131,13 @@ class ArcRegenPlugin : JavaPlugin() {
         fun coordinate(index: Int) = args[index].toIntOrNull() ?: error("Нужна целая координата, получено ${args[index]}")
         val engine = state.engine
         when (val action = command.action) {
+            "reload" -> {
+                check(sender is ConsoleCommandSender) { "Скорость очереди меняет консоль сервера" }
+                require(args.size == 1) { "/arcregen reload" }
+                check(configured.managedVanilla) { "Для очереди нужна управляемая пара Vanilla" }
+                // Compare with the file before platform fallbacks and managed reference selection.
+                state.worldQueue.reloadSpeed(configured, reply)
+            }
             "queue" -> {
                 check(sender is ConsoleCommandSender) { "Очередью управляет консоль сервера" }
                 state.worldQueue.command(args, reply)
@@ -224,6 +232,7 @@ class ArcRegenPlugin : JavaPlugin() {
                 reply("/arcregen debug — состояние записи в CoreProtect")
                 reply("/arcregen check <мир> <X> <Z> — по блоку")
                 reply("/arcregen queue status — очередь восстановления")
+                reply("/arcregen reload — перечитать скорость разовой очереди из config.yml")
             }
         }
     }

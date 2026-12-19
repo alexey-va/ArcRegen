@@ -1,6 +1,7 @@
 package ru.arc.regen
 
 import org.bukkit.World
+import org.bukkit.configuration.file.YamlConfiguration
 import org.bukkit.plugin.java.JavaPlugin
 import ru.arc.core.BoundedAsyncExecutor
 import ru.arc.core.LifecycleTaskScope
@@ -31,10 +32,42 @@ internal class WorldQueue(
     private var dirty = false
     private var closed = false
     private var fault: String? = null
-    private val pace = QueuePace(settings.interval, settings.adaptiveQueue)
+    private var speed = settings.queueSpeed()
+    private var pace = QueuePace(speed.interval, speed.adaptive)
+    private var untilPoll = pace.pollTicks
+    private var reloading = false
     val pollTicks get() = pace.pollTicks
 
     fun load(): CompletableFuture<QueuePlan?> = io.submit { store.loadOrNull() }
+
+    fun reloadSpeed(configured: RegenSettings, reply: (String) -> Unit) {
+        check(!closed && !reloading) { "Дождитесь загрузки настроек" }
+        reloading = true
+        io.submit {
+            val yaml = YamlConfiguration()
+            try {
+                yaml.load(root.resolve("config.yml").toFile())
+            } catch (_: Exception) {
+                error("Не удалось прочитать config.yml. Проверьте файл и синтаксис YAML")
+            }
+            configured.reloadedSpeed(yaml)
+        }.whenComplete { next, failure ->
+            tasks.runSync(token) {
+                if (closed) return@runSync
+                reloading = false
+                if (failure != null) {
+                    reply("Скорость не изменена. ${(failure.cause ?: failure).message}")
+                    return@runSync
+                }
+                if (next.interval != speed.interval || next.adaptive != speed.adaptive) {
+                    pace = QueuePace(next.interval, next.adaptive)
+                    untilPoll = pace.pollTicks
+                }
+                speed = next
+                reply("Скорость очереди со следующего чанка · ${speed.description()}")
+            }
+        }
+    }
 
     fun attach(saved: QueuePlan?) {
         plan = saved ?: return
@@ -74,14 +107,14 @@ internal class WorldQueue(
         }
         val first = p.deferred.nextSetBit(0).takeIf { it >= 0 }?.let(p::chunk)
         val pending = if (first == null) "" else " (первый ${first.x} ${first.z})"
-        val speed = when {
-            !running || !settings.adaptiveQueue -> ""
+        val tempo = when {
+            !running || !speed.adaptive -> ""
             pace.multiplier == 0 -> "темп=ожидание снижения нагрузки, "
             else -> "темп=×${pace.multiplier}, "
         }
         return "Очередь $phase · id=${p.id}, всего=${p.total}, осталось=${p.remaining}, " +
             "восстановлено=${p.changed}, совпало=${p.unchanged}, пропущено=${p.skipped}, " +
-            "отложено=${p.deferred.cardinality()}$pending, $speed" +
+            "отложено=${p.deferred.cardinality()}$pending, $tempo${speed.description()}, " +
             "Lands=${p.lands}, WorldGuard=${p.worldGuard}, граница=${p.outside}, " +
             "таймер=обход для очереди, сохранено=${!dirty && !writing && !engine.queueBusy}"
     }
@@ -207,10 +240,17 @@ internal class WorldQueue(
         plugin.logger.log(Level.WARNING, "Очередь приостановлена", error)
     }
 
+    // Keep a single timer through reloads. A fixed interval still samples load only when due.
+    fun poll() {
+        if (closed || !running || --untilPoll > 0) return
+        untilPoll = pace.pollTicks
+        tick()
+    }
+
     fun tick() {
         if (closed || !running) return
         try {
-            if (settings.adaptiveQueue && engine.queueBusy) engine.pumpQueue()
+            if (speed.adaptive && engine.queueBusy) engine.pumpQueue()
             // The pump can finish or pause a job synchronously and replace the saved plan.
             val p = plan?.takeIf { it.running } ?: return
             val available = !writing && !engine.busy && !engine.manualPending && engine.writeBlocker == null
@@ -218,8 +258,8 @@ internal class WorldQueue(
             check(p.guardKey == guardKey()) { "Изменились защиты очереди" }
             check(activity.covers(p.target, p.created)) { "История действий после сканирования неполная" }
             val index = checkNotNull(p.next())
-            val following = if (pace.multiplier >= 20) p.following(index) else null
-            engine.queued(p, index, following) { outcome ->
+            val admitted = if (pace.multiplier >= 20 || speed.prefetch == 0) speed else speed.copy(prefetch = 0)
+            engine.queued(p, index, admitted) { outcome ->
                 if (closed) return@queued
                 val result = if (index == recoveryHead && outcome == QueueResult.SKIPPED) QueueResult.DEFERRED else outcome
                 // A pause during the job supersedes the captured permission, even on a late success.

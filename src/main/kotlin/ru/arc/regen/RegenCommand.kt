@@ -7,7 +7,7 @@ internal val CONFIRM_COMMAND = Regex("/arcregen apply [0-9a-f]{12}( --force)?")
 internal fun suggestions(args: Array<out String>, canForce: Boolean): List<String> {
     val part = args.lastOrNull().orEmpty()
     val choices = when {
-        args.size <= 1 -> listOf("r", "radius", "check", "preview", "area", "region", "apply", "status", "debug", "cancel", "queue", "help")
+        args.size <= 1 -> listOf("r", "radius", "check", "preview", "area", "region", "apply", "status", "debug", "cancel", "queue", "reload", "help")
         args[0] == "queue" && args.size == 2 -> listOf("status", "fill", "pause", "resume")
         args[0] in listOf("r", "radius") && args.size == 2 -> listOf("0", "1", "2", "3", "5", "10", "15")
         args[0] in listOf("r", "radius") && args.size in listOf(3, 6, 7) ->
