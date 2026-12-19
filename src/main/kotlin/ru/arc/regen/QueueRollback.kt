@@ -1,6 +1,26 @@
 package ru.arc.regen
 
 import org.bukkit.block.data.BlockData
+import java.util.concurrent.CancellationException
+import java.util.concurrent.RejectedExecutionException
+
+/** Only wrap snapshot reads, pure comparison or a write with its own verified compensation. */
+internal class ChunkDataFailure(val operation: String, cause: RuntimeException) : RuntimeException(cause.message, cause)
+
+internal inline fun <T> chunkData(operation: String, readOrRepair: () -> T): T = try {
+    readOrRepair()
+} catch (failure: RuntimeException) {
+    // Unknown wrapped failures can include an API error or a failed repair. Never
+    // turn those, a stopped executor or a cancellation into permission to advance.
+    if (failure.cause != null || failure.suppressed.isNotEmpty() || failure is CancellationException ||
+        failure is RejectedExecutionException || failure is SecurityException) throw failure
+    throw ChunkDataFailure(operation, failure)
+}
+
+internal fun canDeferDataFailure(
+    failure: ChunkDataFailure, stopped: Throwable?, written: Int, reverted: Int,
+    undoFinished: Boolean, blocked: Boolean,
+): Boolean = !blocked && undoFinished && written == reverted && (written == 0 || failure === stopped)
 
 /** Only a mismatch observed before a terrain edit can opt into this recovery path. */
 internal class TerrainConflict : IllegalStateException("changed_during_work")

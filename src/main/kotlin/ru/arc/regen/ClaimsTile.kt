@@ -24,19 +24,21 @@ internal class ClaimsTile private constructor(
     private fun edit(
         block: Block, history: BlockHistory, direction: Change<BlockData>, from: BlockState, to: BlockState,
     ) {
-        check(from.block == block && to.block == block && matches(block, from)) { "changed_during_work" }
+        check(from.block == block && to.block == block && chunkData("tile read") { matches(block, from) }) {
+            "changed_during_work"
+        }
         var started = false
         try {
             history.edit(block, direction, from.takeIf { it is Sign || it is Container }) {
                 started = true
-                write(block, to)
+                chunkData("tile write") { write(block, from, to) }
             }
         } catch (failure: Throwable) {
             if (started && (failure is Exception || failure is LinkageError)) {
                 // The engine advances its cursor only after this call returns. Repair this
                 // position here even if update failed between setting the block and its NBT.
                 try {
-                    write(block, from)
+                    write(block, to, from)
                 } catch (recovery: Throwable) {
                     if (recovery !== failure) failure.addSuppressed(recovery)
                     throw IllegalStateException("Не удалось вернуть блок с данными " +
@@ -47,14 +49,9 @@ internal class ClaimsTile private constructor(
         }
     }
 
-    private fun write(block: Block, state: BlockState) {
-        // On 1.21.11 CraftBlock removes the old tile before replacing a different block
-        // type, without drops. A same-type update could otherwise retain inventory data.
-        if (state is TileState && block.type == state.type) {
-            block.setBlockData(Material.AIR.createBlockData(), false)
-            check(block.type.isAir) { "block_write_failed" }
-        }
-        check(state.update(true, false) && matches(block, state)) { "block_write_failed" }
+    private fun write(block: Block, from: BlockState, to: BlockState) {
+        updateClaimState(block, from, to)
+        check(matches(block, to)) { "block_write_failed" }
     }
 
     private fun matches(block: Block, expected: BlockState): Boolean {
@@ -114,4 +111,14 @@ internal class ClaimsTile private constructor(
             return ClaimsTile(change, before, after)
         }
     }
+}
+
+// Purpur 1.21.11 can run the incoming tile's removal hook with the previous tile's
+// properties (e.g. shrieker with a sensor state). Keep both steps inside one history edit.
+internal fun updateClaimState(block: Block, from: BlockState, to: BlockState) {
+    if (to is TileState && (from is TileState || block.type == to.type)) {
+        block.setBlockData(Material.AIR.createBlockData(), false)
+        check(block.type.isAir) { "block_write_failed" }
+    }
+    check(to.update(true, false)) { "block_write_failed" }
 }

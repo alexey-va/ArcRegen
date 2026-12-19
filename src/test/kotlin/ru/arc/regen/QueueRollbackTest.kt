@@ -7,6 +7,8 @@ import io.mockk.every
 import io.mockk.mockk
 import org.bukkit.Material
 import org.bukkit.block.data.BlockData
+import java.util.concurrent.CancellationException
+import java.util.concurrent.RejectedExecutionException
 
 class QueueRollbackTest : FunSpec({
     fun state(type: Material) = mockk<BlockData> { every { material } returns type }
@@ -14,6 +16,29 @@ class QueueRollbackTest : FunSpec({
     val generated = state(Material.DIRT)
     val external = state(Material.WATER)
     val edit = Change(0, 64, 0, original, generated)
+
+    test("a failed tile or snapshot is deferred only before edits or after its own complete rollback") {
+        val cause = IllegalArgumentException("shrieking")
+        val failure = shouldThrow<ChunkDataFailure> { chunkData("tile write") { throw cause } }
+        failure.cause shouldBe cause
+        failure.operation shouldBe "tile write"
+        canDeferDataFailure(failure, null, 0, 0, true, false) shouldBe true
+        canDeferDataFailure(failure, failure, 18, 18, true, false) shouldBe true
+        canDeferDataFailure(failure, failure, 18, 17, true, false) shouldBe false
+        canDeferDataFailure(failure, failure, 18, 18, false, false) shouldBe false
+        canDeferDataFailure(failure, failure, 18, 18, true, true) shouldBe false
+        canDeferDataFailure(failure, cause, 18, 18, true, false) shouldBe false
+    }
+
+    test("cancellation, failed repair, linkage and infrastructure failures cannot be reclassified as chunk data") {
+        val local = ChunkDataFailure("tile write", IllegalArgumentException("shrieking"))
+        for (error in listOf(CancellationException(), RejectedExecutionException(), SecurityException(),
+            IllegalStateException("repair failed", local), IllegalStateException("API", LinkageError()),
+            IllegalArgumentException().apply { addSuppressed(IllegalStateException()) })) {
+            shouldThrow<RuntimeException> { chunkData("comparison") { throw error } } shouldBe error
+        }
+        shouldThrow<LinkageError> { chunkData("tile write") { throw LinkageError() } }
+    }
 
     test("only a known local veto can defer a partial write, never a provider failure or unresolved undo error") {
         val entity = LocalProtection("protected_entity")

@@ -51,6 +51,19 @@ class ReferenceReadTest : FunSpec({
         capture.accept(chunk)
         shouldThrow<CompletionException> { stale.join() }.cause?.message shouldBe "reference_block_entity"
         verify(exactly = 2) { spawner.getState(true) }
+        val broken = IllegalArgumentException("bad tile")
+        every { spawner.getState(true) } throws broken
+        val failed = read(true)
+        capture.accept(chunk)
+        val error = shouldThrow<CompletionException> { failed.join() }.cause as ChunkDataFailure
+        error.operation shouldBe "reference tile"
+        error.cause shouldBe broken
+        every { source.players } returns listOf(mockk())
+        val occupied = read(true)
+        capture.accept(chunk)
+        val rejected = shouldThrow<CompletionException> { occupied.join() }.cause
+        (rejected is ChunkDataFailure) shouldBe false
+        rejected?.message shouldBe "В эталоне есть игроки"
         verify(exactly = 0) { chunk.getTileEntities(any<Boolean>()) }
     }
 

@@ -410,7 +410,7 @@ internal class RegenEngine(
                 }
                 val rollback = job.queueRollback
                 // A failed history event during undo overrides a recoverable conflict or local veto.
-                if (job.written > 0 && history?.ready != true) {
+                if ((job.written > 0 || queuedAt != null && failure is ChunkDataFailure) && history?.ready != true) {
                     return@run finish("$HISTORY_UNAVAILABLE. Чанк ${id.x} ${id.z}, записано=${job.written}, отменено=${job.reverted}")
                 }
                 // A player can enter after admission. Leave the cursor here, including when
@@ -442,8 +442,14 @@ internal class RegenEngine(
                     queuedAt != null && failure is LocalProtection && code == "protected_entity" ->
                         return@run finish(outcome = QueueResult.DEFERRED)
                     failure != null && code in SKIPS -> skip(checkNotNull(code))
+                    queuedAt != null && failure is ChunkDataFailure && job.safelyReverted(failure) -> {
+                        plugin.logger.log(Level.WARNING,
+                            "Queue deferred ${target.name} ${id.x} ${id.z}, step=${failure.operation}, " +
+                                "written=${job.written}, reverted=${job.reverted}", failure)
+                        return@run finish(outcome = QueueResult.DEFERRED)
+                    }
                     failure != null -> {
-                        if (failure.cause != null || failure !is IllegalStateException && failure !is IllegalArgumentException) {
+                        if (claimsOnly || failure.cause != null || failure !is IllegalStateException && failure !is IllegalArgumentException) {
                             plugin.logger.log(Level.WARNING, "Regeneration stopped at $id", failure)
                         }
                         return@run finish("${id.x} ${id.z} — ${code ?: failure.javaClass.simpleName}")
@@ -597,6 +603,9 @@ internal class RegenEngine(
         fun canDefer(failure: Throwable): Boolean =
             failure === stopped && canDeferPartial(failure, undoBlocker, undoFailed)
 
+        fun safelyReverted(failure: ChunkDataFailure): Boolean =
+            canDeferDataFailure(failure, stopped, written, reverted, undoIndex < 0, undoFailed || undoBlocker != null)
+
         fun waitForPlayer(failure: Throwable?): Boolean =
             failure is LocalProtection && failure.message in setOf("player_nearby", "activity") && !undoFailed &&
                 (written == reverted || failure === stopped && undoBlocker == "player_nearby")
@@ -739,7 +748,7 @@ internal class RegenEngine(
                     if (batch.previewOnly) return true
                     check(batch.proof?.approved?.get(id) == digest) { "containers_changed" }
                 }
-                val a = chunk.getChunkSnapshot(false, true, false)
+                val a = chunkData("target snapshot") { chunk.getChunkSnapshot(false, true, false) }
                 val targetTiles = preserved.orEmpty()
                 val bottom = target.minHeight
                 val top = target.maxHeight
@@ -755,8 +764,13 @@ internal class RegenEngine(
                     claimsOnly, ::currentReference).thenCompose { ref ->
                     worker.submit {
                         val fixed = targetTiles + ref.preserved
-                        val diff = TerrainDiff.compare(a, ref.snapshot, bottom, top, settings, window, includeContainers,
-                            fixed, tileTypes, force, queued, claimsOnly)
+                        check(a.x == id.x && a.z == id.z && ref.snapshot.x == id.x && ref.snapshot.z == id.z) {
+                            "Wrong chunk snapshot"
+                        }
+                        val diff = chunkData("comparison") {
+                            TerrainDiff.compare(a, ref.snapshot, bottom, top, settings, window, includeContainers,
+                                fixed, tileTypes, force, queued, claimsOnly)
+                        }
                         diff to if (detailed) diff.digest() else ""
                     }
                 }
@@ -1015,7 +1029,7 @@ internal class RegenEngine(
                         else {
                             val state = referenceTiles?.getNow(null)?.get(index)
                             check((state != null) == (change.after.material in tileTypes)) { "reference_block_entity" }
-                            val edit = ClaimsTile.capture(block, change, state)
+                            val edit = chunkData("tile snapshot") { ClaimsTile.capture(block, change, state) }
                             tileEdits[index] = edit
                             edit.apply(block, checkNotNull(history))
                         }
@@ -1050,7 +1064,10 @@ internal class RegenEngine(
                 for (x in block.x..block.x + 3) for (y in block.y..block.y + 3) for (z in block.z..block.z + 3) {
                     checkBlock(x, y, z, undo, "protected_biome")
                 }
-                if (write) block.biome = change.after
+                if (write) {
+                    block.biome = change.after
+                    if (undo) check(block.biome.key == change.after.key) { "rollback_write_failed" }
+                }
             }
         }
 

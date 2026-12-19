@@ -27,7 +27,7 @@ internal fun readReference(
                 emptySet()
             }
         }
-        ReferenceRead(chunk.getChunkSnapshot(false, true, false), fixed)
+        ReferenceRead(chunkData("reference snapshot") { chunk.getChunkSnapshot(false, true, false) }, fixed)
     }
 
 // getTileEntities() misses pending tiles. Only the changed positions from the
@@ -39,7 +39,7 @@ internal fun readReferenceTiles(
         buildMap {
             for ((i, change) in diff.containers.withIndex()) {
                 if (change.after.material !in types) continue
-                val state = chunk.getBlock(change.x, change.y, change.z).getState(true)
+                val state = chunkData("reference tile") { chunk.getBlock(change.x, change.y, change.z).getState(true) }
                 check(state is TileState && state.isSnapshot && state.blockData == change.after) { "reference_block_entity" }
                 put(diff.containerStart + i, state)
             }
