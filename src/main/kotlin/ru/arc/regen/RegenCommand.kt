@@ -143,6 +143,11 @@ internal class Confirmations {
         return byOwner.isNotEmpty()
     }
 
+    fun protects(id: ChunkId): Boolean {
+        prune()
+        return byOwner.values.any { it.selection.contains(id) }
+    }
+
     fun save(plan: Preview) {
         prune()
         byOwner[plan.owner] = plan

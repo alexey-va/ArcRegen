@@ -96,12 +96,43 @@ internal class WorldQueue(
     val holdsAutomatic get() = settings.managedVanilla &&
         (filling || writing || dirty || fault != null || (plan?.remaining ?: 0) > 0)
 
+    private fun waitingForConfirmation(p: QueuePlan) =
+        engine.manualPending && p.next()?.let { engine.awaitingConfirmation(p.chunk(it)) } == true
+
+    fun playerStatus(): String? {
+        if (filling) return "Фоновая очередь · поиск чанков · проверено ${filter?.inspected ?: 0}"
+        val p = plan?.takeIf { it.remaining > 0 } ?: return null
+        val phase = when {
+            fault != null -> "остановлена из-за ошибки"
+            !running && (writing || engine.queueBusy) -> "останавливается"
+            !running -> "на паузе"
+            engine.manualBusy -> "уступает ручному заданию"
+            waitingForConfirmation(p) -> "ждёт подтверждения участка"
+            engine.writeBlocker != null -> "ждёт CoreProtect"
+            pace.multiplier == 0 -> "ждёт снижения нагрузки"
+            else -> null
+        }
+        val deferred = p.deferred.cardinality()
+        val progress = when {
+            !running -> "осталось чанков — ${p.remaining}"
+            p.remaining == deferred -> {
+                val end = p.deferred.length()
+                val left = if (p.retryFrom >= end) 0 else p.deferred.get(p.retryFrom, end).cardinality()
+                "повторная проверка · осталось проверить $left · отложено ${deferred - left}"
+            }
+            else -> "проверено ${p.total - p.remaining + deferred} из ${p.total} · отложено $deferred"
+        }
+        return "Фоновая очередь" + (phase?.let { " · $it" } ?: "") + " · $progress"
+    }
+
     fun status(): String {
         if (filling) return "Очередь · заполнение, проверено=${filter?.inspected ?: 0}, запись выключена"
         val p = plan ?: return "Очередь пуста" + (fault?.let { " · $it" } ?: "")
         val phase = when {
             fault != null -> "ошибка · пауза ($fault)"
             p.remaining == 0 -> "завершена"
+            running && engine.manualBusy -> "уступает ручному заданию"
+            running && waitingForConfirmation(p) -> "ожидание подтверждения участка"
             writing && running -> "сохранение"
             running && engine.writeBlocker != null -> "ожидание CoreProtect"
             running -> "в работе"
@@ -260,7 +291,7 @@ internal class WorldQueue(
             if (speed.adaptive && engine.queueBusy) engine.pumpQueue()
             // The pump can finish or pause a job synchronously and replace the saved plan.
             val p = plan?.takeIf { it.running } ?: return
-            val available = !writing && !engine.busy && !engine.manualPending && engine.writeBlocker == null
+            val available = !writing && !engine.busy && !waitingForConfirmation(p) && engine.writeBlocker == null
             if (!pace.allow(plugin.server.averageTickTime, plugin.server.tps[0], available)) return
             check(p.guardKey == guardKey()) { "Изменились защиты очереди" }
             check(activity.covers(p.target, p.created)) { "История действий после сканирования неполная" }

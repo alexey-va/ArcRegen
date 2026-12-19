@@ -172,6 +172,20 @@ class RegenCommandTest : FunSpec({
         suggestions(arrayOf("r", "1", "--f"), true) shouldBe listOf("--force")
     }
 
+    test("a confirmation reserves only the selected chunks of its target and reference until released") {
+        val plans = Confirmations()
+        plans.save(force("admin"))
+        plans.protects(id) shouldBe true
+        plans.protects(id.copy(world = ref)) shouldBe true
+        plans.protects(id.copy(world = UUID.randomUUID())) shouldBe false
+        plans.protects(id.copy(x = id.x + 5)) shouldBe false
+        plans.drop("admin")
+        plans.protects(id) shouldBe false
+        plans.save(Preview(selection, approved, "admin", created = System.nanoTime() - 3_600_000_000_000L,
+            claims = mapOf(id to ClaimStatus())))
+        plans.protects(id) shouldBe false
+    }
+
     test("only the owner's ordinary block edits can be recalculated while awaiting a forced confirmation") {
         val actor = UUID.randomUUID()
         val by = actor.toString()

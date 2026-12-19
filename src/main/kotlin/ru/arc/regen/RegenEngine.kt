@@ -80,16 +80,23 @@ internal class RegenEngine(
             }.isSuccess
         }
     private var active: Batch? = null
+    // A background batch owns exactly one chunk. Reserve its next turn for a
+    // manual request without interrupting writes, undo or the checkpoint.
+    private var waiting: Batch? = null
     private val pending = Confirmations()
     private var closed = false
-    val busy get() = active != null
+    val busy get() = active != null || waiting != null
     val queueBusy get() = active?.queuedAt != null
     val manualPending get() = pending.pending
+    val manualBusy get() = active?.owner != null || waiting != null
+    fun awaitingConfirmation(id: ChunkId) = pending.protects(id)
     private var last = "—"
     private var lastBrief = "Заданий пока не было"
+    private var lastOwner: String? = null
 
     fun disconnect(player: UUID) {
         pending.drop(player.toString())
+        if (waiting?.actor == player) waiting = null
         active?.takeIf { it.actor == player }?.let {
             it.cancelled = true
             it.current?.interrupt()
@@ -98,6 +105,9 @@ internal class RegenEngine(
 
     fun changed(id: ChunkId, actor: UUID? = null) {
         pending.touch(id, actor)
+        waiting?.let { batch ->
+            if (batch.selection.contains(id)) batch.touched.add(id.copy(world = batch.selection.target))
+        }
         active?.let { batch ->
             if (batch.selection.contains(id)) {
                 val target = id.copy(world = batch.selection.target)
@@ -108,6 +118,8 @@ internal class RegenEngine(
     }
 
     fun status(owner: String): String {
+        waiting?.takeIf { it.owner == owner }?.let { return it.waitingStatus() }
+        if (queueBusy) return "Идёт фоновое восстановление"
         active?.let { return it.summary(if (it.cancelled) "Остановка" else it.mode) }
         return pending.get(owner)?.let { "Ваша проверка — ${it.overview}" } ?: "Последнее задание — $last"
     }
@@ -116,17 +128,22 @@ internal class RegenEngine(
         ", FAWE=${fawe?.isEnabled == true}, задание=${active?.progress() ?: "нет"}" +
         (writeBlocker?.let { ". $it" } ?: "")
 
-    fun playerStatus(owner: String, reply: (String) -> Unit) {
+    fun playerStatus(owner: String, background: String?, reply: (String) -> Unit) {
         val batch = active
+        val reserved = waiting
         when {
-            batch != null -> reply(batch.progress())
+            reserved?.owner == owner -> reply(reserved.waitingStatus())
+            batch?.owner == owner -> reply(batch.progress())
             pending.get(owner) != null -> prompt(owner, reply)
-            else -> reply(lastBrief)
+            batch?.owner != null -> reply("Другое ручное задание · ${batch.progress()}")
+            background != null && lastOwner == owner -> reply("Ваше последнее задание · $lastBrief")
+            background == null -> reply(if (batch != null) "Автовосстановление · текущий чанк" else lastBrief)
         }
+        if (background != null) reply(background)
     }
 
     fun prompt(owner: String, reply: (String) -> Unit) {
-        if (busy) return
+        if (active?.owner == owner || waiting?.owner == owner) return
         val plan = pending.get(owner) ?: return
         writeBlocker?.let { return reply(it) }
         if (plan.repeatCommand != null) {
@@ -168,6 +185,11 @@ internal class RegenEngine(
     }
 
     fun cancel(owner: String): String {
+        if (waiting?.owner == owner) {
+            waiting = null
+            pending.drop(owner)
+            return "Запрос отменён до начала работы"
+        }
         val batch = active
         if (batch == null || batch.owner != owner && owner != "console") {
             check(pending.drop(owner)) { "Нет вашей проверки" }
@@ -236,9 +258,22 @@ internal class RegenEngine(
     }
 
     private fun start(batch: Batch) {
-        check(!closed && !busy) { "Выполняется другое задание. /arcregen status" }
+        check(!closed) { "ArcRegen останавливается" }
         batch.checkAuthority()
         if (!batch.previewOnly && batch.queuedAt == null) writeBlocker?.let { error(it) }
+        if (batch.owner != null && active != null && active?.owner == null && waiting == null) {
+            waiting = batch
+            batch.reply(batch.waitingStatus())
+            return
+        }
+        check(!busy) {
+            when (batch.owner) {
+                null -> "Выполняется другое задание"
+                waiting?.owner -> "Ваш запрос уже принят. /regen status"
+                active?.owner -> "Ваше задание уже выполняется. /regen status"
+                else -> "Выполняется другое ручное задание. /regen status"
+            }
+        }
         useBudget(batch.speed?.tickNanos ?: settings.tickNanos)
         if (batch.owner != null) pending.drop(batch.owner)
         if (batch.selection.force && !batch.previewOnly) {
@@ -250,6 +285,21 @@ internal class RegenEngine(
             Bukkit.getPlayer(batch.actor)?.sendActionBar(net.kyori.adventure.text.Component.text(batch.progress()))
         }
         batch.next()
+    }
+
+    private fun startWaiting() {
+        val request = waiting ?: return
+        waiting = null
+        if (closed) return
+        try {
+            check(request.proof == null || pending.get(checkNotNull(request.owner)) === request.proof) {
+                "Срок подтверждения истёк. Повторите проверку"
+            }
+            start(request)
+        } catch (failure: Exception) {
+            if (failure.cause != null) plugin.logger.log(Level.WARNING, "Manual restore could not start", failure)
+            request.reply(failure.message ?: "Не удалось запустить восстановление")
+        }
     }
 
     fun checkClaims(world: World, id: ChunkId): String {
@@ -309,6 +359,8 @@ internal class RegenEngine(
         private var protectedTiles = 0
 
         fun progress() = "$mode · проверено $done из $total"
+
+        fun waitingStatus() = "Запрос принят · чанков $total. Начнётся после текущего фонового чанка. /regen cancel"
 
         private fun brief(state: String): String {
             val reasons = skips.entries.filter { it.key != "unchanged" }.sortedByDescending { it.value }
@@ -417,6 +469,9 @@ internal class RegenEngine(
 
         private fun finish(failure: String? = null, deferred: Boolean = false) {
             active = null
+            // Leave the native drain before changing its tick budget. Until
+            // handoff, busy also covers the gap between this job and the next.
+            if (waiting != null) scope.runLater(1L, ::startWaiting)
             if (completion != null) {
                 if (failure != null) plugin.logger.warning(summary("Очередь остановлена ($failure)"))
                 completion.invoke(when {
@@ -440,6 +495,7 @@ internal class RegenEngine(
             else if (selection.force && !previewOnly) plugin.logger.info(last)
             val confirm = previewOnly && failure == null && !cancelled && approved.isNotEmpty()
             lastBrief = if (failure == null) brief(state) else "Ошибка · $failure"
+            lastOwner = owner
             if (actor == null) reply(last)
             else if (!confirm || repeatCommand == null) reply(lastBrief)
             if (confirm) {
@@ -455,6 +511,7 @@ internal class RegenEngine(
 
     fun closeAsync(): CompletableFuture<Unit> {
         closed = true
+        waiting = null
         pending.clear()
         active?.current?.let {
             if (it.written > it.reverted) plugin.logger.warning("Server stopping during restore of ${it.id}, pending changes=${it.written - it.reverted}")

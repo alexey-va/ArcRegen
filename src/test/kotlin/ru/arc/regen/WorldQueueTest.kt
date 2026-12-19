@@ -430,11 +430,74 @@ class WorldQueueTest : FunSpec({
         }
     }
 
+    test("player progress counts the entire pass and the remaining retries, including blocked retries") {
+        withQueue {
+            store.write(legacy.copy(running = true))
+            session {
+                playerStatus() shouldBe "Фоновая очередь · проверено 0 из 3 · отложено 0"
+                for (i in 0..1) {
+                    tick()
+                    complete(QueueResult.DEFERRED)
+                    flush()
+                }
+                playerStatus() shouldBe "Фоновая очередь · проверено 2 из 3 · отложено 2"
+                tick()
+                complete(QueueResult.CHANGED)
+                playerStatus() shouldBe "Фоновая очередь · повторная проверка · осталось проверить 2 · отложено 0"
+                tick()
+                complete(QueueResult.SKIPPED)
+                flush()
+                playerStatus() shouldBe "Фоновая очередь · повторная проверка · осталось проверить 1 · отложено 1"
+                tick()
+                complete(QueueResult.CHANGED)
+                flush()
+                playerStatus() shouldBe "Фоновая очередь · на паузе · осталось чанков — 1"
+            }
+        }
+    }
+
+    test("a pause is not reported as complete during a checkpoint or rollback") {
+        withQueue {
+            store.write(legacy.copy(running = true))
+            session {
+                tick()
+                pause()
+                playerStatus()!!.contains("останавливается") shouldBe true
+                every { engine.queueBusy } returns true
+                flush()
+                playerStatus()!!.contains("останавливается") shouldBe true
+                every { engine.queueBusy } returns false
+                complete(QueueResult.HALT)
+                playerStatus()!!.contains("на паузе") shouldBe true
+            }
+        }
+    }
+
+    test("a pending confirmation protects its area without stalling unrelated queue work") {
+        withQueue {
+            store.write(legacy.copy(running = true))
+            session {
+                every { engine.manualPending } returns true
+                every { engine.awaitingConfirmation(legacy.chunk(1)) } returns true
+                tick()
+                complete(QueueResult.CHANGED)
+                tick()
+                playerStatus()!!.contains("ждёт подтверждения участка") shouldBe true
+                issued shouldBe listOf(0)
+                every { engine.manualPending } returns false
+                tick()
+                issued shouldBe listOf(0, 1)
+                complete(QueueResult.CHANGED)
+            }
+        }
+    }
+
     test("restored work waits for manual commands and server load and stops on a protection change") {
         withQueue {
             store.write(legacy.copy(running = true))
             session {
                 every { engine.manualPending } returns true
+                every { engine.awaitingConfirmation(legacy.chunk(0)) } returns true
                 tick()
                 every { engine.manualPending } returns false
                 every { plugin.server.tps } returns doubleArrayOf(18.9)

@@ -144,7 +144,7 @@ class ArcRegenPlugin : JavaPlugin() {
             }
             "status" -> {
                 if (sender is Player) {
-                    engine.playerStatus(owner, reply)
+                    engine.playerStatus(owner, state.worldQueue.playerStatus(), reply)
                     return
                 }
                 val rules = settings.rules.count { it.inactivity > 0 || it.unclaim > 0 }
