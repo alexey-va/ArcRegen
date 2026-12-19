@@ -20,6 +20,8 @@ import org.bukkit.block.data.type.WallSign
 import org.bukkit.block.BlockFace
 import org.bukkit.entity.ArmorStand
 import org.bukkit.entity.Entity
+import org.bukkit.entity.EntityType
+import org.bukkit.entity.Horse
 import org.bukkit.entity.ItemFrame
 import org.bukkit.entity.Player
 import org.bukkit.entity.Tameable
@@ -328,6 +330,39 @@ class ChunkGuardsTest : FunSpec({
                 guards.rejection(chunk, 0, 0) shouldBe "protected_entity"
                 guards.rejection(chunk, 0, 0, allowedClaims = ClaimStatus(), preserved = emptySet()) shouldBe null
             }
+        }
+    }
+
+    test("each entity must independently pass the type, name and ownership checks") {
+        guardScenario { _, chunk, _, guards ->
+            fun vehicle(kind: EntityType) = mockk<Vehicle> {
+                every { type } returns kind
+                every { customName() } returns null
+            }
+            val pig = vehicle(EntityType.PIG)
+            val cart = vehicle(EntityType.CHEST_MINECART)
+            val both = setOf(EntityType.PIG, EntityType.CHEST_MINECART)
+            fun check(vararg entities: Entity, allowed: Set<EntityType> = both): String? {
+                every { chunk.entities } returns arrayOf(*entities)
+                return guards.rejection(chunk, 2, 2, allowedEntities = allowed)
+            }
+            check(pig, allowed = emptySet()) shouldBe "protected_entity"
+            check(pig, allowed = setOf(EntityType.PIG)) shouldBe null
+            check(cart, allowed = setOf(EntityType.CHEST_MINECART)) shouldBe null
+            check(cart, allowed = setOf(EntityType.MINECART)) shouldBe "protected_entity"
+            for (single in both) check(pig, cart, allowed = setOf(single)) shouldBe "protected_entity"
+            check(pig, cart) shouldBe null
+            check(pig, cart, vehicle(EntityType.MINECART)) shouldBe "protected_entity"
+            val horse = mockk<Horse> {
+                every { type } returns EntityType.HORSE
+                every { isTamed } returns true
+            }
+            check(horse, allowed = setOf(EntityType.HORSE)) shouldBe "protected_entity"
+            every { pig.customName() } returns net.kyori.adventure.text.Component.text("Named")
+            check(pig, cart) shouldBe "protected_entity"
+            val chest = mockk<BlockState> { every { type } returns Material.CHEST }
+            every { chunk.getTileEntities(false) } returns arrayOf(chest)
+            check(cart) shouldBe "block_entity"
         }
     }
 

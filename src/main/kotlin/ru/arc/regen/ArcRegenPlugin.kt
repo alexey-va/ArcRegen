@@ -140,7 +140,7 @@ class ArcRegenPlugin : JavaPlugin() {
             }
             "queue" -> {
                 check(sender is ConsoleCommandSender) { "Очередью управляет консоль сервера" }
-                state.worldQueue.command(args, reply)
+                state.worldQueue.command(args, command.allowedEntities, reply)
             }
             "status" -> {
                 if (sender is Player) {

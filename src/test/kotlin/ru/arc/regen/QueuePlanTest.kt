@@ -111,7 +111,7 @@ class QueuePlanTest : FunSpec({
                     queue.command(listOf("queue", "resume", "vanilla", old.id)) { error("unexpected resume") }
                 }.message.orEmpty().contains("queue rebuild") shouldBe true
                 queue.tick()
-                verify(exactly = 0) { engine.queued(any(), any(), any(), any()) }
+                verify(exactly = 0) { engine.queued(any(), any(), any(), any(), any()) }
                 queue.closeAsync().get(5, SECONDS)
                 Files.readAllBytes(file.path).contentEquals(bytes) shouldBe true
             } finally {

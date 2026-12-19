@@ -9,6 +9,7 @@ import org.bukkit.block.Container
 import org.bukkit.block.Sign
 import org.bukkit.block.TileState
 import org.bukkit.block.data.BlockData
+import org.bukkit.entity.EntityType
 import org.bukkit.plugin.java.JavaPlugin
 import org.bukkit.util.BoundingBox
 import ru.arc.core.BoundedAsyncExecutor
@@ -206,12 +207,12 @@ internal class RegenEngine(
 
     private val preloads = mutableMapOf<ChunkId, CompletableFuture<*>>()
 
-    fun queued(plan: QueuePlan, index: Int, speed: QueueSpeed, complete: (QueueResult) -> Unit) {
+    fun queued(plan: QueuePlan, index: Int, speed: QueueSpeed, allowedEntities: Set<EntityType>, complete: (QueueResult) -> Unit) {
         val id = plan.chunk(index)
         val selection = Selection(plan.target, plan.reference, RegenArea.chunk(id.x, id.z))
         val sameBudget = budgetNanos == speed.tickNanos
         start(Batch(selection, null, null, {}, queuedAt = plan.created, speed = speed,
-            following = plan.following(index, speed.prefetch), completion = complete))
+            following = plan.following(index, speed.prefetch), allowedEntities = allowedEntities, completion = complete))
         // A replacement must wait for the next tick to avoid spending a second allowance.
         if (speed.adaptive && sameBudget) pumpQueue()
     }
@@ -271,6 +272,7 @@ internal class RegenEngine(
         val selection: Selection, val owner: String?, val proof: Preview?, val reply: (String) -> Unit,
         immediate: Boolean = false, val repeatCommand: String? = null,
         val queuedAt: Long? = null, val speed: QueueSpeed? = null, val following: List<ChunkId> = emptyList(),
+        val allowedEntities: Set<EntityType> = emptySet(),
         val completion: ((QueueResult) -> Unit)? = null,
     ) {
         val actor = when (owner) {
@@ -557,7 +559,7 @@ internal class RegenEngine(
                     Bukkit.getWorld(id.world) !== target -> "world_unloaded"
                     !providersReady() -> "block_protection_unavailable"
                     else -> guards.rejection(chunk, 0, settings.claimRadius, settings.requireLands, settings.requireWorldGuard,
-                        expireContainers, batch.ignoredPlayer, allowedClaims, preserved) { live ->
+                        expireContainers, batch.ignoredPlayer, allowedClaims, preserved, batch.allowedEntities) { live ->
                         // A newly protected block can veto its own undo, not unrelated terrain.
                         undoTiles = live
                         true
@@ -785,7 +787,7 @@ internal class RegenEngine(
                     !insideQueueBorder(target, next.x, next.z) || !insideQueueBorder(source, next.x, next.z) ||
                     !wilderness.unchangedSince(next, batch.queuedAt) || !providersReady() ||
                     guards.rejection(chunk, settings.playerRadius, settings.claimRadius, settings.requireLands,
-                        settings.requireWorldGuard) != null) CompletableFuture.completedFuture(null)
+                        settings.requireWorldGuard, allowedEntities = batch.allowedEntities) != null) CompletableFuture.completedFuture(null)
                 else source.getChunkAtAsync(next.x, next.z, true)
             }.thenAccept { }
         }
@@ -845,7 +847,7 @@ internal class RegenEngine(
             check(source.players.isEmpty()) { "В эталоне есть игроки" }
             check(providersReady()) { "block_protection_unavailable" }
             guards.rejection(checkNotNull(destination), settings.playerRadius, settings.claimRadius, settings.requireLands,
-                settings.requireWorldGuard, expireContainers, batch.ignoredPlayer, allowedClaims, preserved) { live ->
+                settings.requireWorldGuard, expireContainers, batch.ignoredPlayer, allowedClaims, preserved, batch.allowedEntities) { live ->
                 // Reading an unrelated pending tile can materialize it between ticks.
                 val diff = result ?: return@rejection false
                 if ((0 until diff.size).any { diff.protectedAt(it, live) }) return@rejection false

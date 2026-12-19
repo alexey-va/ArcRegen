@@ -17,6 +17,7 @@ import org.bukkit.entity.AbstractVillager
 import org.bukkit.entity.ArmorStand
 import org.bukkit.entity.Display
 import org.bukkit.entity.Entity
+import org.bukkit.entity.EntityType
 import org.bukkit.entity.Hanging
 import org.bukkit.entity.Interaction
 import org.bukkit.entity.Tameable
@@ -124,7 +125,8 @@ class ChunkGuards internal constructor(private val lands: ClaimGuard, private va
     fun rejection(
         chunk: Chunk, playerRadius: Int, claimRadius: Int, requireLands: Boolean = false, requireWorldGuard: Boolean = false,
         allowContainers: Boolean = false, actor: UUID? = null, allowedClaims: ClaimStatus? = null,
-        preserved: Set<Int>? = null, acceptChangedTiles: ((Set<Int>) -> Boolean)? = null,
+        preserved: Set<Int>? = null, allowedEntities: Set<EntityType> = emptySet(),
+        acceptChangedTiles: ((Set<Int>) -> Boolean)? = null,
     ): String? {
         if (!Bukkit.isPrimaryThread()) return "off_thread"
         return protectionRead("chunk_unavailable") {
@@ -148,7 +150,7 @@ class ChunkGuards internal constructor(private val lands: ClaimGuard, private va
                 val live = preserved(chunk, allowContainers)
                 if (live != preserved && acceptChangedTiles?.invoke(live) != true) return "changed_during_work"
             } else if (hasProtectedTiles(chunk, allowContainers)) return "block_entity"
-            if (!force && chunk.entities.any(::protectedEntity)) return "protected_entity"
+            if (!force && chunk.entities.any { protectedEntity(it, allowedEntities) }) return "protected_entity"
             null
         }
     }
@@ -156,10 +158,12 @@ class ChunkGuards internal constructor(private val lands: ClaimGuard, private va
     fun isProtected(world: World, x: Int, y: Int, z: Int): Boolean =
         !Bukkit.isPrimaryThread() || PaperBlockProtection.isProtected(world.uid, x, y, z)
 
-    private fun protectedEntity(entity: Entity): Boolean =
-        entity is Hanging || entity is ArmorStand || entity is Display || entity is Interaction ||
-            entity is Vehicle || entity is AbstractVillager || (entity is Tameable && entity.isTamed) ||
-            entity.customName() != null
+    private fun protectedEntity(entity: Entity, allowed: Set<EntityType>): Boolean {
+        val protectedType = entity is Hanging || entity is ArmorStand || entity is Display || entity is Interaction ||
+            entity is Vehicle || entity is AbstractVillager
+        if (protectedType && (allowed.isEmpty() || entity.type !in allowed)) return true
+        return (entity is Tameable && entity.isTamed) || entity.customName() != null
+    }
 }
 
 // Overworld 4022 places sensors throughout deep caves. Identical sculk is left completely alone.

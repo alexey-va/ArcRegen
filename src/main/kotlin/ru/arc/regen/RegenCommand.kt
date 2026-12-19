@@ -1,14 +1,37 @@
 package ru.arc.regen
 
+import org.bukkit.entity.EntityType
 import org.bukkit.entity.Player
 
 internal val CONFIRM_COMMAND = Regex("/arcregen apply [0-9a-f]{12}( --force)?")
+
+// Each flag names exactly one entity type. Do not infer permission for a whole
+// Bukkit interface (for example Vehicle also includes pigs and chest minecarts).
+internal val queueEntityFlags by lazy {
+    val types = listOf(
+        EntityType.PIG, EntityType.HORSE, EntityType.DONKEY, EntityType.MULE,
+        EntityType.SKELETON_HORSE, EntityType.ZOMBIE_HORSE, EntityType.LLAMA, EntityType.TRADER_LLAMA,
+        EntityType.CAMEL, EntityType.CAMEL_HUSK, EntityType.STRIDER, EntityType.HAPPY_GHAST,
+        EntityType.NAUTILUS, EntityType.ZOMBIE_NAUTILUS, EntityType.VILLAGER, EntityType.WANDERING_TRADER,
+        EntityType.MINECART, EntityType.CHEST_MINECART, EntityType.FURNACE_MINECART, EntityType.HOPPER_MINECART,
+        EntityType.TNT_MINECART, EntityType.SPAWNER_MINECART, EntityType.COMMAND_BLOCK_MINECART,
+        EntityType.ARMOR_STAND, EntityType.ITEM_FRAME, EntityType.GLOW_ITEM_FRAME, EntityType.PAINTING,
+        EntityType.LEASH_KNOT, EntityType.BLOCK_DISPLAY, EntityType.ITEM_DISPLAY, EntityType.TEXT_DISPLAY,
+        EntityType.INTERACTION,
+    ) + EntityType.entries.filter { it.name.endsWith("_BOAT") || it.name.endsWith("_RAFT") }
+    types.associateBy {
+        val name = it.name.lowercase().replace('_', '-')
+        "--allow-" + name + if (name.endsWith('s')) "es" else "s"
+    }
+}
 
 internal fun suggestions(args: Array<out String>, canForce: Boolean): List<String> {
     val part = args.lastOrNull().orEmpty()
     val choices = when {
         args.size <= 1 -> listOf("r", "radius", "check", "preview", "area", "region", "apply", "status", "debug", "cancel", "queue", "reload", "help")
         args[0] == "queue" && args.size == 2 -> listOf("status", "fill", "pause", "resume")
+        args.size >= 5 && args[0] == "queue" && args[1] == "resume" ->
+            queueEntityFlags.keys.filterNot { it in args.dropLast(1) }
         args[0] in listOf("r", "radius") && args.size == 2 -> listOf("0", "1", "2", "3", "5", "10", "15")
         args[0] in listOf("r", "radius") && args.size in listOf(3, 6, 7) ->
             if (canForce) listOf("--force", "--now") else listOf("--now")
@@ -52,6 +75,7 @@ internal fun Player.mayRestore(force: Boolean) = hasPermission(ADMIN) && (!force
 
 internal data class RegenCommand(
     val action: String, val args: List<String>, val force: Boolean, val now: Boolean,
+    val allowedEntities: Set<EntityType> = emptySet(),
 ) {
     companion object {
         fun parsePlayer(input: Array<out String>, label: String = "regen"): RegenCommand {
@@ -81,6 +105,14 @@ internal data class RegenCommand(
             val name = input.firstOrNull()?.lowercase() ?: "status"
             val action = if (name == "r") "radius" else name
             val flags = input.filter { it.startsWith("--") }
+            if (action == "queue" && input.getOrNull(1).equals("resume", true) && flags.isNotEmpty()) {
+                require(input.size == 4 + flags.size && input.drop(4) == flags) {
+                    "/arcregen queue resume <мир> <номер> [--allow-…]"
+                }
+                val allowed = flags.map { requireNotNull(queueEntityFlags[it]) { "Неизвестный флаг очереди $it" } }.toSet()
+                require(allowed.size == flags.size) { "Не повторяйте флаги очереди" }
+                return RegenCommand(action, input.take(4), force = false, now = false, allowedEntities = allowed)
+            }
             require(flags.size <= 1 && (flags.isEmpty() || input.last() == flags.single())) {
                 "Укажите только один флаг в конце команды"
             }

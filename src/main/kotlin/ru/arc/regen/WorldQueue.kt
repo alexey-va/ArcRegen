@@ -2,6 +2,7 @@ package ru.arc.regen
 
 import org.bukkit.World
 import org.bukkit.configuration.file.YamlConfiguration
+import org.bukkit.entity.EntityType
 import org.bukkit.plugin.java.JavaPlugin
 import ru.arc.core.BoundedAsyncExecutor
 import ru.arc.core.LifecycleTaskScope
@@ -27,6 +28,8 @@ internal class WorldQueue(
     private var filter: QueueFilter? = null
     private var filling = false
     private val running get() = plan?.running == true
+    // Console opt-ins expire on pause or restart. ARQ snapshots never grant exceptions.
+    private var allowedEntities = emptySet<EntityType>()
     private var write: CompletableFuture<QueuePlan>? = null
     private val writing get() = write != null
     private var dirty = false
@@ -112,11 +115,13 @@ internal class WorldQueue(
             pace.multiplier == 0 -> "темп=ожидание снижения нагрузки, "
             else -> "темп=×${pace.multiplier}, "
         }
+        val exceptions = if (allowedEntities.isEmpty()) "" else
+            "исключения=" + queueEntityFlags.filterValues { it in allowedEntities }.keys.joinToString(" ") + ", "
         return "Очередь $phase · id=${p.id}, всего=${p.total}, осталось=${p.remaining}, " +
             "восстановлено=${p.changed}, совпало=${p.unchanged}, пропущено=${p.skipped}, " +
             "отложено=${p.deferred.cardinality()}$pending, $tempo${speed.description()}, " +
             "Lands=${p.lands}, WorldGuard=${p.worldGuard}, граница=${p.outside}, " +
-            "таймер=обход для очереди, сохранено=${!dirty && !writing && !engine.queueBusy}"
+            "${exceptions}таймер=обход для очереди, сохранено=${!dirty && !writing && !engine.queueBusy}"
     }
 
     private fun worlds(): Pair<World, World> {
@@ -150,12 +155,13 @@ internal class WorldQueue(
         val current = plan ?: return
         if (current.running) {
             pace.reset()
+            allowedEntities = emptySet()
             plan = current.copy(running = false)
             dirty = true
         }
     }
 
-    fun command(args: List<String>, reply: (String) -> Unit) {
+    fun command(args: List<String>, allowed: Set<EntityType> = emptySet(), reply: (String) -> Unit) {
         val action = args.getOrNull(1)?.lowercase()
         when {
             action == "status" && args.size == 2 -> reply(status())
@@ -186,6 +192,7 @@ internal class WorldQueue(
                 require(args[3] == p.id) { "Не совпадает номер очереди" }
                 check(!dirty) { "Не сохранён прогресс. Повторите /arcregen queue pause" }
                 plan = p.resumed().copy(running = true)
+                allowedEntities = allowed
                 fault = null
                 dirty = true
                 checkpoint(reply)
@@ -259,7 +266,7 @@ internal class WorldQueue(
             check(activity.covers(p.target, p.created)) { "История действий после сканирования неполная" }
             val index = checkNotNull(p.next())
             val admitted = if (pace.multiplier >= 20 || speed.prefetch == 0) speed else speed.copy(prefetch = 0)
-            engine.queued(p, index, admitted) { outcome ->
+            engine.queued(p, index, admitted, allowedEntities) { outcome ->
                 if (closed) return@queued
                 val result = if (index == recoveryHead && outcome == QueueResult.SKIPPED) QueueResult.DEFERRED else outcome
                 // A pause during the job supersedes the captured permission, even on a late success.

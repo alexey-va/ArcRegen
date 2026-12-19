@@ -6,6 +6,7 @@ import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
 import org.bukkit.configuration.file.YamlConfiguration
+import org.bukkit.entity.EntityType
 import org.bukkit.plugin.java.JavaPlugin
 import ru.arc.core.LifecycleTaskScope
 import ru.arc.core.ScheduledTask
@@ -23,6 +24,43 @@ import java.util.logging.Logger
 import kotlin.io.path.createTempDirectory
 
 class WorldQueueTest : FunSpec({
+    test("only the confirmed run gets the selected entity exceptions, including its retry") {
+        withQueue {
+            val types = setOf(EntityType.PIG, EntityType.CHEST_MINECART)
+            val pending = legacy.advance(0, QueueResult.DEFERRED).advance(1, QueueResult.CHANGED)
+            store.write(pending)
+            session {
+                val args = listOf("queue", "resume", "vanilla", legacy.id)
+                shouldThrow<IllegalArgumentException> { command(args.dropLast(1) + "other", types) {} }
+                status().contains("--allow") shouldBe false
+                command(args, types) {}
+                flush()
+                status().contains("--allow-pigs --allow-chest-minecarts") shouldBe true
+                tick()
+                complete(QueueResult.CHANGED)
+                tick()
+                complete(QueueResult.DEFERRED)
+                flush()
+                status().contains("--allow") shouldBe false
+                resume()
+                flush()
+                tick()
+                complete(QueueResult.DEFERRED)
+                flush()
+                command(args, types) {}
+                flush()
+            }
+            session {
+                status().contains("--allow") shouldBe false
+                tick()
+                complete(QueueResult.CHANGED)
+            }
+            issued shouldBe listOf(2, 0, 0, 0)
+            exceptions shouldBe listOf(types, types, emptySet(), emptySet())
+            saved().remaining shouldBe 0
+        }
+    }
+
     test("reload takes effect at the next admission without restarting the current job or changing a pause") {
         withQueue {
             store.write(legacy.copy(running = true))
@@ -476,12 +514,14 @@ private class QueueFixture(target: UUID, reference: UUID) {
         0, 0, 0, 3, guardKey = queueGuardKey(settings, false, false, "1.21.11"))
     val issued = mutableListOf<Int>()
     val budgets = mutableListOf<Long>()
+    val exceptions = mutableListOf<Set<EntityType>>()
     private lateinit var completion: (QueueResult) -> Unit
     val engine = mockk<RegenEngine>(relaxed = true) {
         every { writeBlocker } returns null
-        every { queued(any(), any(), any(), any()) } answers {
+        every { queued(any(), any(), any(), any(), any()) } answers {
             issued.add(secondArg())
             budgets.add(thirdArg<QueueSpeed>().tickNanos)
+            exceptions.add(arg(3))
             completion = lastArg()
         }
     }

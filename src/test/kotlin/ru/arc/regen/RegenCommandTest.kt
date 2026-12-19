@@ -5,6 +5,7 @@ import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
+import org.bukkit.entity.EntityType
 import org.bukkit.entity.Player
 import org.bukkit.util.BoundingBox
 import java.util.UUID
@@ -40,6 +41,34 @@ class RegenCommandTest : FunSpec({
         }
         shouldThrow<IllegalArgumentException> { RegenArea.radius(29_999_983, 0, 1) }
         shouldThrow<IllegalArgumentException> { RegenArea.radius(Int.MIN_VALUE, 0, 0) }
+    }
+
+    test("queue exceptions are exact, independently selectable and require a confirmed resume") {
+        fun parse(line: String) = RegenCommand.parse(line.split(" ").toTypedArray())
+        val resume = "queue resume vanilla token"
+        parse(resume).allowedEntities shouldBe emptySet()
+        val selected = parse("$resume --allow-chest-minecarts --allow-pigs --allow-horses")
+        selected.args shouldBe resume.split(" ")
+        selected.force shouldBe false
+        selected.now shouldBe false
+        selected.allowedEntities shouldBe setOf(EntityType.PIG, EntityType.HORSE, EntityType.CHEST_MINECART)
+        for ((flag, type) in queueEntityFlags) {
+            parse("$resume $flag").allowedEntities shouldBe setOf(type)
+        }
+        queueEntityFlags["--allow-minecarts"] shouldBe EntityType.MINECART
+        queueEntityFlags["--allow-oak-chest-boats"] shouldBe EntityType.OAK_CHEST_BOAT
+        queueEntityFlags["--allow-nautiluses"] shouldBe EntityType.NAUTILUS
+        suggestions(arrayOf("queue", "resume", "vanilla", "token", "--allow-pigs", "--allow-pig"), false) shouldBe emptyList()
+        suggestions(arrayOf("queue", "resume", "vanilla", "token", "--allow-chest"), false) shouldBe listOf("--allow-chest-minecarts")
+        for (invalid in listOf(
+            "queue resume vanilla --allow-pigs", "queue resume --allow-pigs vanilla token",
+            "$resume --allow-pigs extra", "$resume --allow-pigs --allow-pigs", "$resume --allow-pigs --force",
+            "$resume --allow-all", "$resume --allow-players", "$resume --allow-chests", "$resume --allow-pig",
+            "$resume --allow-pigs-and-chest-minecarts", "$resume --now",
+        )) shouldThrow<IllegalArgumentException> { parse(invalid) }
+        for (invalid in listOf("queue fill vanilla", "queue status", "radius 0")) {
+            shouldThrow<IllegalStateException> { parse("$invalid --allow-pigs") }
+        }
     }
 
     test("force and immediate are distinct modes and can never be combined") {
