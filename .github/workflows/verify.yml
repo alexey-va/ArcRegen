@@ -13,7 +13,7 @@ jobs:
           distribution: temurin
           java-version: '25'
       - uses: alexey-va/arc-core/.github/actions/verify-consumer@8b98f0f0dbc274d5489e492f2598f03995bbf706
-      - uses: alexey-va/arc-core/.github/actions/paper-tests@1a70bc5109925f4ddbdd1d30354dcd814dfdd312
+      - uses: alexey-va/arc-core/.github/actions/paper-tests@a2a716eab6ad3917fd3692efd7c6688f8a3e2d22
       - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
       # The release repository is not reachable from all hosted runners.
       - name: Check out the sources of arc-core 2.7.93
@@ -23,7 +23,7 @@ jobs:
           ref: 8b98f0f0dbc274d5489e492f2598f03995bbf706
           path: .ci/arc-core
           persist-credentials: false
-      - uses: alexey-va/arc-core/.github/actions/paper-e2e@1a70bc5109925f4ddbdd1d30354dcd814dfdd312
+      - uses: alexey-va/arc-core/.github/actions/paper-e2e@a2a716eab6ad3917fd3692efd7c6688f8a3e2d22
         with:
           arc: 'false'
       - run: ./gradlew --init-script "$PAPER_TEST_INIT" --include-build .ci/arc-core -PpublicationGroup=ru.ruscrafting.arc -PreleaseVersion=2.7.93 check shadowJar preparePaperProbe

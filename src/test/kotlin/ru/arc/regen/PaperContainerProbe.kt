@@ -18,8 +18,8 @@ class PaperContainerProbe : JavaPlugin(), Listener {
     }
 
     override fun onEnable() {
-        check(java.lang.Boolean.getBoolean("arcregen.containerProbe"))
-        val world = checkNotNull(server.getWorld("regen-probe"))
+        check(java.lang.Boolean.getBoolean("arc.paperProbe"))
+        val world = checkNotNull(server.getWorld("probe"))
         server.pluginManager.registerEvents(this, this)
         server.scheduler.runTask(this, Runnable {
             try {
