@@ -13,7 +13,7 @@ jobs:
           distribution: temurin
           java-version: '25'
       - uses: alexey-va/arc-core/.github/actions/verify-consumer@8b98f0f0dbc274d5489e492f2598f03995bbf706
-      - uses: alexey-va/arc-core/.github/actions/paper-tests@a2a716eab6ad3917fd3692efd7c6688f8a3e2d22
+      - uses: alexey-va/arc-core/.github/actions/paper-tests@2c31fde13cefe2392953f7af7ea7bca666bb2e87
       - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
       # The release repository is not reachable from all hosted runners.
       - name: Check out the sources of arc-core 2.7.93
