@@ -279,6 +279,16 @@ ArcRegen сверяет сид, высоты, структуры и тип ге�
 python3 -B ../arc-core/scripts/verify_consumer_architecture.py .
 ```
 
-Сборка использует опубликованные модули arc-core 2.7.93. Проверка контракта закреплена на `6a0627e15e971fc30bc48df320e0deb37bd26fc8` в [.github/workflows/verify.yml](.github/workflows/verify.yml). [Манифест](arc-core-consumer.toml) перечисляет atomic-files, chunk-tickets, coalesced-writes, health, localized-text, logging, paper-block-protection, paper-testing, runtime и scheduling. Локальная проверка контракта завершилась с `CONSUMER_CONTRACT_SUMMARY status=ok`.
+Сборка использует опубликованные модули arc-core 2.7.93. Проверка контракта закреплена на `8b98f0f0dbc274d5489e492f2598f03995bbf706` в [.github/workflows/verify.yml](.github/workflows/verify.yml). [Манифест](arc-core-consumer.toml) перечисляет atomic-files, chunk-tickets, coalesced-writes, health, localized-text, logging, paper-block-protection, paper-testing, runtime и scheduling. Локальная проверка контракта завершилась с `CONSUMER_CONTRACT_SUMMARY status=ok`.
+
+В CI отдельный тест поднимает Paper 26.3 №277 и CoreProtect CE 25.0 на loopback с временным миром и SQLite. Он проверяет выпадение предметов, восстановление слота, отказ при поздней правке и записи CoreProtect после остановки. Тест напрямую вызывает внутренние операции с бочкой. Режим очереди `--claims-only` на 26.3 остаётся выключенным.
+
+Для локального запуска с соседней копией arc-core той же ревизии, что в workflow, нужны Java 25 и Python 3. Скрипт запускает отдельный сервер с принятием EULA.
+
+```sh
+PAPER_E2E_ARC=false bash ../arc-core/.github/actions/paper-e2e/prepare.sh
+./gradlew --init-script ../arc-core/.github/actions/paper-tests/paper263.init.gradle test preparePaperProbe
+bash src/test/paper/container.sh
+```
 
 Подробные результаты сравнений есть в [протоколе испытаний](VERIFICATION.md).

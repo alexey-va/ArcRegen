@@ -122,13 +122,23 @@ class TerrainSourcesTest : FunSpec({
                 val occupied = root.resolve("reference")
                 occupied.mkdir() shouldBe true
                 every { server.worldContainer } returns root
-                every { reference.worldPath } returns occupied.toPath()
+                val level = root.resolve("world").toPath()
+                val dimension = level.resolve("dimensions/minecraft/reference")
+                val levelDirectory = Server::class.java.methods.singleOrNull { it.name == "getLevelDirectory" && it.parameterCount == 0 }
+                if (levelDirectory != null) every { levelDirectory.invoke(server) } returns level
+                every { reference.worldPath } returns if (levelDirectory != null) dimension else occupied.toPath()
                 var created = false
                 every { server.getWorld(NamespacedKey.minecraft("reference")) } answers { if (created) reference else null }
                 every { server.getWorld("reference") } answers { if (created) reference else null }
                 shouldThrow<IllegalArgumentException> { terrain.prepare(target, "reference") }
                 verify(exactly = 0) { server.createWorld(any()) }
                 occupied.delete() shouldBe true
+                if (levelDirectory != null) {
+                    dimension.toFile().mkdirs() shouldBe true
+                    shouldThrow<IllegalArgumentException> { terrain.prepare(target, "reference") }
+                    verify(exactly = 0) { server.createWorld(any()) }
+                    dimension.toFile().delete() shouldBe true
+                }
                 val creator = slot<WorldCreator>()
                 every { server.createWorld(capture(creator)) } answers {
                     created = true

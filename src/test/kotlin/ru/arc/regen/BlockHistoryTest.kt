@@ -74,6 +74,28 @@ class BlockHistoryTest : FunSpec({
         }
     }
 
+    test("a write with the right material but the wrong axis is neither confirmed nor rolled back over a later edit") {
+        MockBukkitTestRuntime.open().use { paper ->
+            val log = HistoryFixture()
+            val block = paper.addSimpleWorld("target").getBlockAt(-17, 75, 47)
+            fun logData(axis: org.bukkit.Axis) = (Material.OAK_LOG.createBlockData() as Orientable).apply { this.axis = axis }
+            val change = Change<BlockData>(15, 75, 15, logData(org.bukkit.Axis.Y), logData(org.bukkit.Axis.X))
+            val other = logData(org.bukkit.Axis.Z)
+            block.setStateForTest(change.before)
+            val failure = shouldThrow<IllegalStateException> {
+                log.history.edit(block, change) { block.setStateForTest(other) }
+            }
+            failure.message shouldBe "block_write_failed"
+            log.rows shouldBe emptyList()
+
+            val rollback = QueueRollback(TerrainConflict())
+            rollback.undo(change, { block.blockData }) { error("must preserve the new axis") } shouldBe false
+            block.blockData shouldBe other
+            rollback.changed shouldBe 1
+            rollback.canSkip(failure, 1, 0, true, false) shouldBe false
+        }
+    }
+
     test("a failed FAWE flush records only positions that really changed, including the tail after a gap") {
         MockBukkitTestRuntime.open().use { paper ->
             val log = HistoryFixture()

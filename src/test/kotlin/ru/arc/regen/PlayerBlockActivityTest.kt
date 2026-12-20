@@ -2,6 +2,7 @@ package ru.arc.regen
 
 import io.kotest.core.spec.style.FunSpec
 import io.papermc.paper.event.player.PlayerPickBlockEvent
+import io.papermc.paper.event.player.PlayerPickItemEvent
 import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
@@ -41,7 +42,15 @@ class PlayerBlockActivityTest : FunSpec({
             visited.size shouldBe 0
             interact(Action.RIGHT_CLICK_BLOCK)
             interact(Action.LEFT_CLICK_BLOCK)
-            paper.callEvent(PlayerPickBlockEvent(player, block, false, 1, 2))
+            // The pick event's constructor gained an ItemStack in 26.3.
+            // Dispatch through its actual handler list on both supported APIs.
+            val pick = mockk<PlayerPickBlockEvent>()
+            every { pick.handlers } returns PlayerPickItemEvent.getHandlerList()
+            every { pick.isAsynchronous } returns false
+            every { pick.isCancelled } returns false
+            every { pick.block } returns block
+            every { pick.player } returns player
+            paper.callEvent(pick)
             visited shouldBe List(3) { ChunkId(world.uid, -2, 1) }
         }
     }

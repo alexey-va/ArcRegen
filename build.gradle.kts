@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "ru.ruscrafting"
-version = "0.6.16"
+version = "0.6.17"
 description = "Regenerate inactive wilderness chunks using the original terrain generator"
 
 repositories {
@@ -72,3 +72,15 @@ tasks.shadowJar {
     exclude("org/bukkit/**", "io/papermc/**", "net/kyori/adventure/**", "org/slf4j/**")
 }
 tasks.assemble { dependsOn(tasks.shadowJar) }
+
+// Keep the probe out of the production artifact and load the exact shadow JAR under test.
+val paperProbeJar by tasks.registering(Jar::class) {
+    archiveFileName.set("ArcRegenContainerProbe.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("paper-test"))
+    from(sourceSets.test.get().output.classesDirs) { include("ru/arc/regen/PaperContainerProbe*.class") }
+    from("src/test/paper/paper-plugin.yml")
+}
+tasks.register<Sync>("preparePaperProbe") {
+    from(paperProbeJar, tasks.shadowJar, layout.buildDirectory.file("paper-e2e/ArcCore.jar"))
+    into(layout.buildDirectory.dir("paper-test/plugins"))
+}

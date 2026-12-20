@@ -1,6 +1,7 @@
 package ru.arc.regen
 
 import io.papermc.paper.block.TileStateInventoryHolder
+import org.bukkit.Bukkit
 import org.bukkit.Material
 import org.bukkit.block.Block
 import org.bukkit.block.BlockState
@@ -116,7 +117,12 @@ internal class ClaimsTile private constructor(
 // Purpur 1.21.11 can run the incoming tile's removal hook with the previous tile's
 // properties (e.g. shrieker with a sensor state). Keep both steps inside one history edit.
 internal fun updateClaimState(block: Block, from: BlockState, to: BlockState) {
-    if (to is TileState && (from is TileState || block.type == to.type)) {
+    // Paper 26.3 spills the old inventory even with physics disabled. This also applies
+    // to the compensating write when the incoming tile was only partially installed.
+    if (ContainerEdits.isContainer(block.type) && Bukkit.getMinecraftVersion() == "26.3") {
+        ContainerEdits.clearWithoutDrops(block)
+        if (to.type == Material.AIR) return
+    } else if (to is TileState && (from is TileState || block.type == to.type)) {
         block.setBlockData(Material.AIR.createBlockData(), false)
         check(block.type.isAir) { "block_write_failed" }
     }

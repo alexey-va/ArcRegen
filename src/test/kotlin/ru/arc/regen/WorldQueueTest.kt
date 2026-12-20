@@ -46,6 +46,24 @@ class WorldQueueTest : FunSpec({
         }
     }
 
+    test("Paper 26.3 refuses claims-only even for a fully deferred queue with a matching key") {
+        withQueue {
+            every { plugin.server.minecraftVersion } returns "26.3"
+            val plan = legacy.advance(0, QueueResult.DEFERRED).advance(1, QueueResult.CHANGED)
+                .advance(2, QueueResult.CHANGED).copy(guardKey = queueGuardKey(settings, false, false, "26.3"))
+            store.write(plan)
+            val bytes = Files.readAllBytes(store.path)
+            session {
+                shouldThrow<IllegalStateException> {
+                    command(listOf("queue", "resume", "vanilla", plan.id), onlyClaims = true) {}
+                }.message shouldBe "$CLAIMS_ONLY проверен только на 1.21.11"
+                tick()
+                issued shouldBe emptyList()
+            }
+            Files.readAllBytes(store.path).contentEquals(bytes) shouldBe true
+        }
+    }
+
     test("claims-only requires a confirmed retry and never expands the mask or survives a restart") {
         withQueue {
             val args = listOf("queue", "resume", "vanilla", legacy.id)

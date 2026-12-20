@@ -57,6 +57,14 @@ internal object ContainerEdits {
         return MessageDigest.getInstance("SHA-256").digest(payload)
     }
 
+    fun clearWithoutDrops(block: Block) {
+        val air = Material.AIR.createBlockData().createBlockState().copy(block.location)
+        check(air.isPlaced && air.block == block && air.type == Material.AIR &&
+            checkNotNull(revertPlace).invoke(air, false) == true && block.type == Material.AIR) {
+            "container_unavailable"
+        }
+    }
+
     fun replace(block: Block, target: BlockData, snapshot: Container?, minecraftVersion: String) {
         check(supportsExpiry(minecraftVersion)) { "container_unavailable" }
         val original = block.blockData
@@ -64,11 +72,7 @@ internal object ContainerEdits {
         checkSnapshot(block, original, snapshot)
         try {
             if (snapshot != null && minecraftVersion == "26.3") {
-                val air = Material.AIR.createBlockData().createBlockState().copy(block.location)
-                check(air.isPlaced && air.block == block && air.type == Material.AIR &&
-                    checkNotNull(revertPlace).invoke(air, false) == true && block.type == Material.AIR) {
-                    "container_unavailable"
-                }
+                clearWithoutDrops(block)
                 if (target.material == Material.AIR) return
             } else if (snapshot?.type == target.material) {
                 // CraftBukkit preserves the tile when only the BlockData changes.

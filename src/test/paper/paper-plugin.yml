@@ -1,0 +1,14 @@
+name: ArcRegenContainerProbe
+main: ru.arc.regen.PaperContainerProbe
+version: '1'
+api-version: '26.3'
+dependencies:
+  server:
+    ArcRegen:
+      load: BEFORE
+      required: true
+      join-classpath: true
+    CoreProtect:
+      load: BEFORE
+      required: true
+      join-classpath: false
