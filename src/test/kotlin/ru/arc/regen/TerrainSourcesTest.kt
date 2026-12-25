@@ -1,5 +1,6 @@
 package ru.arc.regen
 
+import com.magmaguy.betterstructures.listeners.ExternalGeneration.GenerationWitness
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
@@ -67,6 +68,36 @@ class TerrainSourcesTest : FunSpec({
             every { server.getWorld(id) } returns null
             shouldThrow<IllegalStateException> { terrain.validate(target, reference) }
             verify(exactly = 0) { server.createWorld(any()) }
+        }
+    }
+
+    test("only the verified BetterStructures observer is safe on the restore target, never on the reference") {
+        withTerrain { server, terrain ->
+            val target = server.vanilla("vanilla")
+            val reference = server.vanilla("arc_regen_vanilla")
+            val structures = mockk<JavaPlugin>()
+            every { server.pluginManager.getPlugin("BetterStructures") } returns structures
+            every { structures.isEnabled } returns true
+            every { structures.pluginMeta.version } returns "2.7.17-local.3"
+            val witness = GenerationWitness(target)
+            every { target.populators } returns mutableListOf(witness)
+            terrain.kind(target) shouldBe "vanilla"
+            terrain.validate(target, reference)
+
+            every { reference.populators } returns mutableListOf(GenerationWitness(reference))
+            shouldThrow<IllegalArgumentException> { terrain.validate(target, reference) }
+                .message shouldBe "Мир arc_regen_vanilla — неподдерживаемый обработчик генерации ExternalGeneration\$GenerationWitness"
+            every { reference.populators } returns mutableListOf()
+            every { target.populators } returns mutableListOf(witness, mockk<BlockPopulator>())
+            shouldThrow<IllegalArgumentException> { terrain.validate(target, reference) }
+            every { target.populators } returns mutableListOf(witness)
+            every { structures.pluginMeta.version } returns "untested"
+            shouldThrow<IllegalArgumentException> { terrain.kind(target) }
+            every { structures.pluginMeta.version } returns "2.7.17-local.3"
+            every { structures.isEnabled } returns false
+            shouldThrow<IllegalArgumentException> { terrain.kind(target) }
+            every { server.pluginManager.getPlugin("BetterStructures") } returns null
+            shouldThrow<IllegalArgumentException> { terrain.kind(target) }
         }
     }
 

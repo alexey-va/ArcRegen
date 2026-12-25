@@ -33,7 +33,7 @@ internal class TerrainSources(
             "У миров отличаются сид, высота или генерация структур"
         }
         val source = inspect(target)
-        val donor = inspect(reference)
+        val donor = inspect(reference, isReference = true)
         require((source == null) == (donor == null)) { "Разные типы генераторов" }
         if (source != null && donor != null) {
             require(target.generator !== reference.generator && source.engine !== donor.engine) {
@@ -93,7 +93,16 @@ internal class TerrainSources(
     private class IrisSource(val engine: Any, val signature: Signature)
     internal data class Signature(val dimension: String, val pack: String, val epoch: String, val legacy: Boolean = false)
 
-    private fun inspect(world: World): IrisSource? {
+    // This build records new chunk coordinates without touching the region. BetterStructures
+    // may place structures later, so its observer is never safe on a pristine reference.
+    private fun isGenerationWitness(type: Class<*>): Boolean {
+        if (type.name != "com.magmaguy.betterstructures.listeners.ExternalGeneration\$GenerationWitness") return false
+        val owner = server.pluginManager.getPlugin("BetterStructures") ?: return false
+        return owner.isEnabled && owner.pluginMeta.version == "2.7.17-local.3" &&
+            type.classLoader === owner.javaClass.classLoader
+    }
+
+    private fun inspect(world: World, isReference: Boolean = false): IrisSource? {
         check(server.isPrimaryThread && server.getWorld(world.uid) === world) { "Нужен загруженный мир на потоке сервера" }
         // Paper 26 reopens Iris dimensions as CUSTOM, even when newly created as NORMAL.
         val generator = world.generator
@@ -104,7 +113,11 @@ internal class TerrainSources(
         if (generator == null) {
             // A disabled generator can leave a null Bukkit generator in an explicitly configured world.
             val settings = server.spigot().bukkitConfig.getConfigurationSection("worlds.${world.name}")
-            require(world.populators.isEmpty()) { "У мира ${world.name} есть дополнительные обработчики генерации" }
+            for (populator in world.populators) {
+                require(!isReference && isGenerationWitness(populator.javaClass)) {
+                    "Мир ${world.name} — неподдерживаемый обработчик генерации ${populator.javaClass.name.substringAfterLast('.')}"
+                }
+            }
             require(world.key.namespace == "minecraft" && world.biomeProvider == null &&
                 world.worldType == WorldType.NORMAL && ordinary(world) && settings?.getString("generator").isNullOrBlank() &&
                 settings?.getString("biome-provider").isNullOrBlank() &&
