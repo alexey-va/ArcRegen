@@ -1,7 +1,6 @@
 package ru.arc.regen
 
 import io.papermc.paper.block.TileStateInventoryHolder
-import org.bukkit.Bukkit
 import org.bukkit.Material
 import org.bukkit.block.Block
 import org.bukkit.block.BlockState
@@ -11,6 +10,7 @@ import org.bukkit.block.Sign
 import org.bukkit.block.TileState
 import org.bukkit.block.data.BlockData
 import org.bukkit.loot.Lootable
+import java.lang.reflect.Modifier
 
 /** One synchronous edit in a ticketed target chunk. Both snapshots belong to the target. */
 internal class ClaimsTile private constructor(
@@ -67,10 +67,18 @@ internal class ClaimsTile private constructor(
         // CraftBlockState.equals ignores tile data and update returns true even if the
         // native tile was missing. Compare detached full tags, including components.
         private val snapshotNbt by lazy {
-            Class.forName("org.bukkit.craftbukkit.block.CraftBlockEntityState").getMethod("getSnapshotNBT")
+            protectionRead(null) {
+                Class.forName("org.bukkit.craftbukkit.block.CraftBlockEntityState").getMethod("getSnapshotNBT")
+                    .takeIf { !Modifier.isStatic(it.modifiers) && it.returnType.name == "net.minecraft.nbt.CompoundTag" }
+            }
         }
 
-        private fun nbt(state: TileState): Any = checkNotNull(snapshotNbt.invoke(state))
+        fun requireSupported() {
+            check(snapshotNbt != null) { "$CLAIMS_ONLY требует чтения данных блока через getSnapshotNBT()" }
+            check(ContainerEdits.supportsExpiry()) { "$CLAIMS_ONLY требует удаления без выпадения предметов через revertPlace" }
+        }
+
+        private fun nbt(state: TileState): Any = checkNotNull(checkNotNull(snapshotNbt).invoke(state))
 
         fun capture(block: Block, change: Change<BlockData>, source: TileState?): ClaimsTile {
             val before = block.getState(true)
@@ -117,14 +125,11 @@ internal class ClaimsTile private constructor(
 // Purpur 1.21.11 can run the incoming tile's removal hook with the previous tile's
 // properties (e.g. shrieker with a sensor state). Keep both steps inside one history edit.
 internal fun updateClaimState(block: Block, from: BlockState, to: BlockState) {
-    // Paper 26.3 spills the old inventory even with physics disabled. This also applies
-    // to the compensating write when the incoming tile was only partially installed.
-    if (ContainerEdits.isContainer(block.type) && Bukkit.getMinecraftVersion() == "26.3") {
+    // Removal effects also exist outside the ordinary container list (e.g. bookshelves).
+    // During compensation a failed update may already have cleared the block to air.
+    if (!block.type.isAir && (from is TileState || to is TileState && block.type == to.type)) {
         ContainerEdits.clearWithoutDrops(block)
         if (to.type == Material.AIR) return
-    } else if (to is TileState && (from is TileState || block.type == to.type)) {
-        block.setBlockData(Material.AIR.createBlockData(), false)
-        check(block.type.isAir) { "block_write_failed" }
     }
     check(to.update(true, false)) { "block_write_failed" }
 }

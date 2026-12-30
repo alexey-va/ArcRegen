@@ -46,9 +46,53 @@ class WorldQueueTest : FunSpec({
         }
     }
 
-    test("Paper 26.3 refuses claims-only even for a fully deferred queue with a matching key") {
+    test("claims-only processes the full saved mask and retries an occupied chunk on 26.3 and custom builds") {
+        for (version in listOf("26.3", "custom-paper")) withQueue {
+            every { plugin.server.minecraftVersion } returns version
+            val fresh = legacy.copy(guardKey = queueGuardKey(settings, false, false, version))
+            val args = listOf("queue", "resume", "vanilla", fresh.id)
+            store.write(fresh)
+            session {
+                shouldThrow<IllegalArgumentException> { command(args.dropLast(1) + "other", onlyClaims = true) {} }
+                shouldThrow<IllegalArgumentException> { command(args, setOf(EntityType.PIG), true) {} }
+                command(args, onlyClaims = true) {}
+                flush()
+                saved().running shouldBe false
+                tick()
+                complete(QueueResult.WAIT_FOR_PLAYER)
+                flush()
+                saved().deferred[0] shouldBe true
+                saved().next() shouldBe 1
+                tick()
+                complete(QueueResult.CHANGED)
+                pause()
+                flush()
+                saved().next() shouldBe 2
+            }
+            session {
+                tick()
+                issued shouldBe listOf(0, 1)
+                command(args, onlyClaims = true) {}
+                flush()
+                tick()
+                complete(QueueResult.UNCHANGED)
+                tick()
+                complete(QueueResult.CHANGED)
+                flush()
+                saved().remaining shouldBe 0
+                saved().changed shouldBe 2
+                saved().unchanged shouldBe 1
+                saved().skipped shouldBe 0
+            }
+            issued shouldBe listOf(0, 1, 2, 0)
+            claimsOnlyRuns shouldBe listOf(true, true, true, true)
+        }
+    }
+
+    test("missing tile support blocks claims-only before starting or changing the saved plan") {
         withQueue {
             every { plugin.server.minecraftVersion } returns "26.3"
+            every { engine.requireClaimsOnlySupport() } throws IllegalStateException("missing snapshot API")
             val plan = legacy.advance(0, QueueResult.DEFERRED).advance(1, QueueResult.CHANGED)
                 .advance(2, QueueResult.CHANGED).copy(guardKey = queueGuardKey(settings, false, false, "26.3"))
             store.write(plan)
@@ -56,7 +100,7 @@ class WorldQueueTest : FunSpec({
             session {
                 shouldThrow<IllegalStateException> {
                     command(listOf("queue", "resume", "vanilla", plan.id), onlyClaims = true) {}
-                }.message shouldBe "$CLAIMS_ONLY проверен только на 1.21.11"
+                }.message shouldBe "missing snapshot API"
                 tick()
                 issued shouldBe emptyList()
             }
@@ -64,16 +108,10 @@ class WorldQueueTest : FunSpec({
         }
     }
 
-    test("claims-only requires a confirmed retry and never expands the mask or survives a restart") {
+    test("claims-only can resume a deferred retry without expanding the mask or surviving a restart") {
         withQueue {
             val args = listOf("queue", "resume", "vanilla", legacy.id)
             val partial = legacy.advance(0, QueueResult.DEFERRED).advance(1, QueueResult.CHANGED)
-            store.write(partial)
-            session {
-                shouldThrow<IllegalArgumentException> { command(args, onlyClaims = true) {} }
-                tick()
-                issued shouldBe emptyList()
-            }
             val last = partial.advance(2, QueueResult.DEFERRED).advance(0, QueueResult.SKIPPED)
                 .advance(2, QueueResult.SKIPPED)
             store.write(last)
@@ -524,6 +562,26 @@ class WorldQueueTest : FunSpec({
             }
             saved() shouldBe legacy
             issued shouldBe emptyList()
+        }
+    }
+
+    test("a gap in past activity does not block explicit claims-only work or enable normal resume") {
+        withQueue {
+            store.write(legacy)
+            session(clean = false) {}
+            session {
+                shouldThrow<IllegalStateException> { resume() }
+                command(listOf("queue", "resume", "vanilla", legacy.id), onlyClaims = true) {}
+                flush()
+                tick()
+                issued shouldBe listOf(0)
+                complete(QueueResult.CHANGED)
+                pause()
+                flush()
+                shouldThrow<IllegalStateException> { resume() }
+                saved().next() shouldBe 1
+                saved().running shouldBe false
+            }
         }
     }
 

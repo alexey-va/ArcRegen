@@ -33,6 +33,6 @@ def check_persistence(server, log):
     db.close()
 
 
-probe.run("[ArcRegenContainerProbe] CONTAINER_PROBE_OK dropped=0 restored=3 conflict=preserved",
+probe.run("[ArcRegenContainerProbe] CONTAINER_PROBE_OK dropped=0 restored=3 conflict=preserved tiles=verified",
           after_stop=check_persistence)
 PYDB

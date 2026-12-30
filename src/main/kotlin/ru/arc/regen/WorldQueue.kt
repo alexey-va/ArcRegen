@@ -217,12 +217,12 @@ internal class WorldQueue(
             plugin.server.minecraftVersion, engine.blockProviders.names())
     }
 
-    private fun resumeTarget(p: QueuePlan): World {
+    private fun resumeTarget(p: QueuePlan, onlyClaims: Boolean = false): World {
         val (target, reference) = worlds()
         check(p.matches(target.uid, reference.uid, guardKey())) {
             "Изменились мир, эталон, версия или защиты. Перепроверьте очередь через queue rebuild"
         }
-        check(p.created <= System.currentTimeMillis() && activity.covers(p.target, p.created)) {
+        check(p.created <= System.currentTimeMillis() && (onlyClaims || activity.covers(p.target, p.created))) {
             "История действий после сканирования неполная"
         }
         return target
@@ -263,7 +263,7 @@ internal class WorldQueue(
             action == "resume" && args.size in 3..4 -> {
                 val p = checkNotNull(plan) { "Очередь пуста" }
                 check(!running && !filling && !writing && !engine.busy && p.remaining > 0) { "Проверьте /arcregen queue status" }
-                val target = resumeTarget(p)
+                val target = resumeTarget(p, onlyClaims)
                 require(target.matchesWorld(args[2])) { "Неверный мир" }
                 if (args.size == 3) {
                     return reply("Без ожидания срока могут исчезнуть постройки вне приватов. " +
@@ -272,10 +272,8 @@ internal class WorldQueue(
                 require(args[3] == p.id) { "Не совпадает номер очереди" }
                 check(!dirty) { "Не сохранён прогресс. Повторите /arcregen queue pause" }
                 if (onlyClaims) {
-                    require(allowed.isEmpty() && p.remaining == p.deferred.cardinality()) {
-                        "$CLAIMS_ONLY доступен только для отложенных чанков после основного прохода"
-                    }
-                    check(plugin.server.minecraftVersion == "1.21.11") { "$CLAIMS_ONLY проверен только на 1.21.11" }
+                    require(allowed.isEmpty()) { "$CLAIMS_ONLY используется отдельно" }
+                    engine.requireClaimsOnlySupport()
                     plugin.logger.info("$CLAIMS_ONLY · ${target.name} · ${p.id} · осталось=${p.remaining}, " +
                         "буфер приватов=${settings.claimRadius}, постройки и вещи вне приватов могут исчезнуть")
                 }
@@ -354,10 +352,9 @@ internal class WorldQueue(
             val available = idle && !waitingForApproval && engine.writeBlocker == null
             if (!pace.allow(plugin.server.averageTickTime, plugin.server.tps[0], available)) return
             check(p.guardKey == guardKey()) { "Изменились защиты очереди" }
-            check(activity.covers(p.target, p.created)) { "История действий после сканирования неполная" }
+            check(claimsOnly || activity.covers(p.target, p.created)) { "История действий после сканирования неполная" }
             val index = checkNotNull(p.next())
-            if (claimsOnly) {
-                check(index < p.cursor && p.deferred[index]) { "Чанк не входит в отложенный остаток" }
+            if (claimsOnly && index < p.cursor) {
                 val id = p.chunk(index)
                 waitingForPlayer = checkNotNull(Bukkit.getWorld(p.target)).players.any {
                     val at = it.location
@@ -368,7 +365,12 @@ internal class WorldQueue(
             val admitted = if (pace.multiplier >= 20 || speed.prefetch == 0) speed else speed.copy(prefetch = 0)
             engine.queued(p, index, admitted, allowedEntities, claimsOnly) { outcome ->
                 if (closed) return@queued
-                val result = if (index == recoveryHead && outcome == QueueResult.SKIPPED) QueueResult.DEFERRED else outcome
+                // Visit an occupied chunk again after the main pass. Only the retry waits in place.
+                val result = when {
+                    claimsOnly && index >= p.cursor && outcome == QueueResult.WAIT_FOR_PLAYER -> QueueResult.DEFERRED
+                    index == recoveryHead && outcome == QueueResult.SKIPPED -> QueueResult.DEFERRED
+                    else -> outcome
+                }
                 // A pause during the job supersedes the captured permission, even on a late success.
                 val current = checkNotNull(plan)
                 val next = current.advance(index, result)
@@ -387,7 +389,7 @@ internal class WorldQueue(
         }
     }
 
-    // A restart must not silently switch a restricted retry to the normal rule
+    // A restart must not silently switch a claims-only pass to the normal rule
     // for WorldGuard (intersection without the extra buffer). Persist only its pause.
     private fun diskPlan(current: QueuePlan) = if (claimsOnly) current.copy(running = false) else current
 

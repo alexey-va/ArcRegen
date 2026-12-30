@@ -238,11 +238,13 @@ internal class RegenEngine(
 
     private val preloads = mutableMapOf<ChunkId, CompletableFuture<*>>()
 
+    fun requireClaimsOnlySupport() = ClaimsTile.requireSupported()
+
     fun queued(
         plan: QueuePlan, index: Int, speed: QueueSpeed, allowedEntities: Set<EntityType>,
         claimsOnly: Boolean = false, complete: (QueueResult) -> Unit,
     ) {
-        require(!claimsOnly || (index < plan.cursor && plan.deferred[index] && allowedEntities.isEmpty()))
+        require(!claimsOnly || (index == plan.next() && allowedEntities.isEmpty()))
         val id = plan.chunk(index)
         val selection = Selection(plan.target, plan.reference, RegenArea.chunk(id.x, id.z))
         val sameBudget = budgetNanos == speed.tickNanos
@@ -428,7 +430,8 @@ internal class RegenEngine(
                     return@run finish(outcome = QueueResult.WAIT_FOR_PLAYER)
                 }
                 if (rollback != null && failure != null && !cancelled && job.canSkipConflict(failure)) {
-                    plugin.logger.info("Queue skipped $id after terrain conflict, written=${job.written}, " +
+                    val action = if (claimsOnly) "deferred" else "skipped"
+                    plugin.logger.info("Queue $action $id after terrain conflict, written=${job.written}, " +
                         "reverted=${job.reverted}, alreadyOriginal=${rollback.original}, preserved=${rollback.changed}")
                 } else if (job.written > job.reverted && failure != null) {
                     if (queuedAt != null && !cancelled && job.canDefer(failure)) {
@@ -447,6 +450,7 @@ internal class RegenEngine(
                     // Keep it eligible even if the entity is already present on this visit.
                     queuedAt != null && failure is LocalProtection && code == "protected_entity" ->
                         return@run finish(outcome = QueueResult.DEFERRED)
+                    retryAfterSkip(claimsOnly, code) -> return@run finish(outcome = QueueResult.DEFERRED)
                     failure != null && code in SKIPS -> skip(checkNotNull(code))
                     queuedAt != null && failure is ChunkDataFailure && job.safelyReverted(failure) -> {
                         plugin.logger.log(Level.WARNING,
@@ -897,18 +901,19 @@ internal class RegenEngine(
         private fun prefetch(next: ChunkId) {
             if (next in preloads || target.isChunkLoaded(next.x, next.z) && source.isChunkLoaded(next.x, next.z)) return
             if (!insideQueueBorder(target, next.x, next.z) || !insideQueueBorder(source, next.x, next.z)) return
-            if (!wilderness.unchangedSince(next, checkNotNull(batch.queuedAt))) return
+            if (!batch.claimsOnly && !wilderness.unchangedSince(next, checkNotNull(batch.queuedAt))) return
             if (guards.claimRejection(target, next.x, next.z, settings.claimRadius,
-                    settings.requireLands, settings.requireWorldGuard) != null) return
+                    settings.requireLands, settings.requireWorldGuard, bufferRegions = batch.claimsOnly) != null) return
             preloads[next] = target.getChunkAtAsync(next.x, next.z, false).thenCompose { chunk ->
                 if (!Bukkit.isPrimaryThread() || closed || interrupted || active !== batch || batch.cancelled ||
                     batch.current !== this || chunk == null || chunk.world !== target || !chunk.isLoaded ||
                     chunk.x != next.x || chunk.z != next.z || Bukkit.getWorld(next.world) !== target ||
                     Bukkit.getWorld(batch.selection.source) !== source || source.players.isNotEmpty() ||
                     !insideQueueBorder(target, next.x, next.z) || !insideQueueBorder(source, next.x, next.z) ||
-                    !wilderness.unchangedSince(next, batch.queuedAt) || !providersReady() ||
+                    (!batch.claimsOnly && !wilderness.unchangedSince(next, checkNotNull(batch.queuedAt))) || !providersReady() ||
                     guards.rejection(chunk, settings.playerRadius, settings.claimRadius, settings.requireLands,
-                        settings.requireWorldGuard, allowedEntities = batch.allowedEntities) != null) CompletableFuture.completedFuture(null)
+                        settings.requireWorldGuard, allowedEntities = batch.allowedEntities,
+                        claimsOnly = batch.claimsOnly) != null) CompletableFuture.completedFuture(null)
                 else source.getChunkAtAsync(next.x, next.z, true)
             }.thenAccept { }
         }
@@ -1071,7 +1076,7 @@ internal class RegenEngine(
                         originals[index] = original
                     }
                     checkNotNull(history).edit(block, change, original) {
-                        ContainerEdits.replace(block, change.after, original, plugin.server.minecraftVersion)
+                        ContainerEdits.replace(block, change.after, original)
                     }
                 }
             } else {

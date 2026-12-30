@@ -25,6 +25,13 @@ internal fun canDeferDataFailure(
 /** Only a mismatch observed before a terrain edit can opt into this recovery path. */
 internal class TerrainConflict : IllegalStateException("changed_during_work")
 
+// A moving fluid can invalidate an otherwise valid snapshot. Once compensation is
+// complete, keep this chunk in the retry mask instead of losing it from a full pass.
+internal fun retryAfterSkip(claimsOnly: Boolean, reason: String?) = claimsOnly && when (reason) {
+    "changed_during_work", "activity", "container_viewed", "chunk_unavailable", "reference_unavailable" -> true
+    else -> false
+}
+
 /** A known local veto. A provider outage or an exception from the writer must still halt the pass. */
 internal class LocalProtection(reason: String) : IllegalStateException(reason) {
     companion object {

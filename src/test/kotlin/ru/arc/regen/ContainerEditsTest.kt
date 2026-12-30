@@ -5,6 +5,7 @@ import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
 import io.mockk.verify
 import org.bukkit.ChunkSnapshot
 import org.bukkit.Material
@@ -75,14 +76,23 @@ class ContainerEditsTest : FunSpec({
         }
     }
 
-    test("expiry fails closed without the 26.3 CraftBlockState removal method") {
-        ContainerEdits.supportsExpiry("1.21.11") shouldBe true
-        ContainerEdits.supportsExpiry("26.3") shouldBe false
-        ContainerEdits.supportsExpiry("26.4") shouldBe false
+    test("both no-drop hooks are detected by signature, independent of the server label") {
+        class NoArgument { fun revertPlace() = true }
+        class WithFlag { fun revertPlace(flag: Boolean) = !flag }
+        class WrongParameter { fun revertPlace(flag: Int) = flag == 0 }
+        class WrongResult { fun revertPlace() = Unit }
+        ContainerEdits.removalMethod(NoArgument::class.java)?.invoke(NoArgument()) shouldBe true
+        ContainerEdits.removalMethod(WithFlag::class.java)?.invoke(WithFlag(), false) shouldBe true
+        ContainerEdits.removalMethod(WrongParameter::class.java) shouldBe null
+        ContainerEdits.removalMethod(WrongResult::class.java) shouldBe null
+    }
+
+    test("expiry fails closed without a CraftBlockState removal method") {
+        ContainerEdits.supportsExpiry() shouldBe false
         MockBukkitTestRuntime.open().use {
             val fixture = ContainerEditFixture()
             shouldThrow<IllegalStateException> {
-                ContainerEdits.replace(fixture.block, fixture.target, fixture.originalState, "26.3")
+                ContainerEdits.replace(fixture.block, fixture.target, fixture.originalState)
             }.message shouldBe "container_unavailable"
             fixture.writes shouldBe emptyList()
             verify(exactly = 0) { fixture.originalState.update(any(), any()) }
@@ -179,7 +189,7 @@ class ContainerEditsTest : FunSpec({
             val fixture = ContainerEditFixture()
             val snapshot = ContainerEdits.capture(fixture.block)
             snapshot shouldBe fixture.originalState
-            ContainerEdits.replace(fixture.block, fixture.target, snapshot, "1.21.11")
+            fixture.withRemoval { ContainerEdits.replace(fixture.block, fixture.target, snapshot) }
             fixture.writes shouldBe listOf(Material.AIR, Material.BARREL)
             fixture.block.blockData shouldBe fixture.target
             verify(exactly = 0) {
@@ -206,7 +216,7 @@ class ContainerEditsTest : FunSpec({
             val fixture = ContainerEditFixture().apply { failPlacement = true }
             val snapshot = ContainerEdits.capture(fixture.block)
             shouldThrow<IllegalStateException> {
-                ContainerEdits.replace(fixture.block, fixture.target, snapshot, "1.21.11")
+                fixture.withRemoval { ContainerEdits.replace(fixture.block, fixture.target, snapshot) }
             }.message shouldBe "failed target placement"
             fixture.block.blockData shouldBe fixture.original
             verify(exactly = 1) { fixture.originalState.update(true, false) }
@@ -220,6 +230,15 @@ private class ContainerEditFixture {
     var failPlacement = false
     val writes = mutableListOf<Material>()
     private var current = original
+    fun withRemoval(test: () -> Unit) = mockkObject(ContainerEdits) {
+        every { ContainerEdits.supportsExpiry() } returns true
+        every { ContainerEdits.clearWithoutDrops(block) } answers {
+            current = data(Material.AIR)
+            writes.add(Material.AIR)
+        }
+        test()
+    }
+
     val block = mockk<Block> {
         every { type } answers { current.material }
         every { blockData } answers { current }

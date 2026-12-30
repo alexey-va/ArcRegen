@@ -17,6 +17,21 @@ class QueueRollbackTest : FunSpec({
     val external = state(Material.WATER)
     val edit = Change(0, 64, 0, original, generated)
 
+    test("a compensated terrain conflict gets a new snapshot on the claims-only retry, never a claim override") {
+        val conflict = TerrainConflict()
+        val undo = QueueRollback(conflict)
+        undo.canSkip(conflict, 1, 1, finished = true, blocked = false) shouldBe true
+        retryAfterSkip(true, conflict.message) shouldBe true
+        retryAfterSkip(false, conflict.message) shouldBe false
+        for (code in listOf("activity", "container_viewed", "chunk_unavailable", "reference_unavailable")) {
+            retryAfterSkip(true, code) shouldBe true
+            retryAfterSkip(false, code) shouldBe false
+        }
+        for (code in listOf(null, "lands_claim", "worldguard_region", "lands_unavailable", "protected_block", "outside_border")) {
+            retryAfterSkip(true, code) shouldBe false
+        }
+    }
+
     test("a failed tile or snapshot is deferred only before edits or after its own complete rollback") {
         val cause = IllegalArgumentException("shrieking")
         val failure = shouldThrow<ChunkDataFailure> { chunkData("tile write") { throw cause } }

@@ -40,7 +40,7 @@ class ArcRegenPlugin : JavaPlugin() {
             // JavaPlugin.reloadConfig swallows parser errors and may silently fall back to unlocked defaults.
             val configured = RegenSettings.read(YamlConfiguration().apply { load(dataFolder.resolve("config.yml")) })
             val supported = if (configured.rules.any { it.expireContainers } &&
-                !ContainerEdits.supportsExpiry(server.minecraftVersion)) {
+                !ContainerEdits.supportsExpiry()) {
                 logger.warning("Container replacement is unverified on ${server.minecraftVersion}. Keeping container protection.")
                 configured.copy(rules = configured.rules.map { it.copy(expireContainers = false) })
             } else configured
@@ -197,7 +197,7 @@ class ArcRegenPlugin : JavaPlugin() {
                 }
                 reply("/arcregen check <мир> <X> <Z> — по блоку")
                 reply("/arcregen queue status — очередь восстановления")
-                reply("/arcregen queue resume <мир> <номер> $CLAIMS_ONLY — только отложенные, с защитой приватов и буфера")
+                reply("/arcregen queue resume <мир> <номер> $CLAIMS_ONLY — весь остаток очереди с защитой приватов и буфера")
                 reply("/arcregen reload — перечитать скорость разовой очереди из config.yml")
             }
         }
