@@ -16,7 +16,6 @@ import org.bukkit.block.Chest
 import org.bukkit.block.Container
 import org.bukkit.block.data.BlockData
 import org.bukkit.block.data.type.Chest as ChestData
-import org.bukkit.configuration.file.YamlConfiguration
 import org.bukkit.entity.HumanEntity
 import org.bukkit.inventory.Inventory
 import ru.arc.paper.testing.MockBukkitTestRuntime
@@ -36,9 +35,8 @@ class ContainerEditsTest : FunSpec({
                 every { getBlockData(1, 0, 0) } returns if (source) right else air
                 every { getBiome(0, 0, 0) } returns if (source) Biome.PLAINS else Biome.DESERT
             }
-            val settings = RegenSettings.read(YamlConfiguration().apply { loadFromString("worlds: []") })
             val diff = TerrainDiff.compare(
-                snapshot(false), snapshot(true), 0, 4, settings, Clip(0, 0, 3, 3), expireContainers = true,
+                snapshot(false), snapshot(true), 0, 4, Clip(0, 0, 3, 3), expireContainers = true,
                 tileTypes = setOf(Material.OAK_WALL_SIGN, Material.CHEST), force = true,
             )
             diff.protectedTiles shouldBe 1
@@ -65,9 +63,8 @@ class ContainerEditsTest : FunSpec({
                 every { getBlockData(4, 0, 0) } returns nest
                 every { getBiome(any(), any(), any()) } returns if (source) Biome.PLAINS else Biome.DESERT
             }
-            val settings = RegenSettings.read(YamlConfiguration().apply { loadFromString("worlds: []") })
             val diff = TerrainDiff.compare(
-                snapshot(false), snapshot(true), 0, 4, settings, Clip(0, 0, 11, 3), expireContainers = true,
+                snapshot(false), snapshot(true), 0, 4, Clip(0, 0, 11, 3), expireContainers = true,
                 tileTypes = setOf(Material.BARREL, Material.BELL, Material.BEE_NEST), force = true,
             )
             diff.protectedTiles shouldBe 1

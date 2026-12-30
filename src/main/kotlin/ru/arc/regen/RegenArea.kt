@@ -6,6 +6,10 @@ import java.util.concurrent.TimeUnit
 /** Inclusive horizontal coordinates. Conversion to chunk coordinates must floor negative inputs. */
 @ConsistentCopyVisibility
 internal data class RegenArea private constructor(val x1: Int, val z1: Int, val x2: Int, val z2: Int) {
+    init {
+        require(listOf(x1, z1, x2, z2).all { it in -EDGE until EDGE }) { "Участок за границей мира" }
+    }
+
     val width = (x2 shr 4) - (x1 shr 4) + 1
     val count = width * ((z2 shr 4) - (z1 shr 4) + 1)
     val label get() = "X=$x1..$x2 Z=$z1..$z2"
@@ -22,18 +26,19 @@ internal data class RegenArea private constructor(val x1: Int, val z1: Int, val 
     }
 
     companion object {
-        const val LIMIT = 1024
+        const val MAX_RADIUS = 100
+        const val RADIUS_HINT = "Радиус — от 0 до $MAX_RADIUS чанков"
+        private const val AREA_LIMIT = 1024
         private const val EDGE = 29_999_984
 
         fun area(x: Int, z: Int, otherX: Int, otherZ: Int): RegenArea {
-            require(listOf(x, z, otherX, otherZ).all { it in -EDGE until EDGE }) { "Участок за границей мира" }
             val minX = minOf(x, otherX)
             val minZ = minOf(z, otherZ)
             val maxX = maxOf(x, otherX)
             val maxZ = maxOf(z, otherZ)
             val columns = (maxX shr 4) - (minX shr 4) + 1L
             val rows = (maxZ shr 4) - (minZ shr 4) + 1L
-            require(columns * rows <= LIMIT) { "За один запуск можно обработать до $LIMIT чанков" }
+            require(columns * rows <= AREA_LIMIT) { "/arcregen area — до $AREA_LIMIT чанков" }
             return RegenArea(minX, minZ, maxX, maxZ)
         }
 
@@ -42,17 +47,17 @@ internal data class RegenArea private constructor(val x1: Int, val z1: Int, val 
 
         /** Whole chunks in the square around the block, including the centre. */
         fun radius(blockX: Int, blockZ: Int, distance: Int): RegenArea {
-            require(distance in 0..15) { "Радиус в чанках от 0 до 15" }
+            require(distance in 0..MAX_RADIUS) { RADIUS_HINT }
             require(blockX in -EDGE until EDGE && blockZ in -EDGE until EDGE) { "Центр за границей мира" }
             val x = blockX shr 4
             val z = blockZ shr 4
-            return area((x - distance) * 16, (z - distance) * 16, (x + distance) * 16 + 15, (z + distance) * 16 + 15)
+            return RegenArea((x - distance) * 16, (z - distance) * 16, (x + distance) * 16 + 15, (z + distance) * 16 + 15)
         }
 
         private fun grid(x: Int, z: Int, size: Int): RegenArea {
             val limit = EDGE / size
             require(x in -limit until limit && z in -limit until limit) { "Номер за границей мира" }
-            return area(x * size, z * size, x * size + size - 1, z * size + size - 1)
+            return RegenArea(x * size, z * size, x * size + size - 1, z * size + size - 1)
         }
     }
 }
@@ -70,7 +75,7 @@ internal data class Selection(
         id.x in (area.x1 shr 4)..(area.x2 shr 4) && id.z in (area.z1 shr 4)..(area.z2 shr 4)
 }
 
-/** A region retains just the digest of each approved diff, never 1,024 block/biome snapshots. */
+/** Keep a digest per approved chunk, never the block and biome snapshots for the whole selection. */
 internal class Preview(
     val selection: Selection,
     val approved: Map<ChunkId, String>,

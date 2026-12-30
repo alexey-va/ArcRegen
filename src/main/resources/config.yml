@@ -29,8 +29,6 @@ adaptive-queue: false
 # queue-tick-budget-ms: 10
 # Read ahead this many chunk pairs at high adaptive speed (0..8). Zero disables it.
 queue-prefetch: 4
-max-block-changes: 8192
-max-biome-changes: 64
 tick-budget-ms: 2
 # 3.9.2 cannot prove which historical pack generated an existing chunk.
 allow-legacy-iris: false

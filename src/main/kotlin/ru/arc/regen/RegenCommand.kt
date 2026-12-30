@@ -26,6 +26,21 @@ internal val queueEntityFlags by lazy {
     }
 }
 
+private val radiusNames = listOf("r", "radius")
+private val radii = 0..RegenArea.MAX_RADIUS
+private val radiusArguments = radii.map(Int::toString)
+
+private fun String.isRadius() = toIntOrNull()?.let { it in radii } == true
+
+private fun radiusSuggestions(args: Array<out String>, flags: List<String>): List<String> = when {
+    args.size == 2 || args.size == 5 -> if (args.last().isEmpty()) {
+        listOf("0", "1", "2", "3", "5", "10", RegenArea.MAX_RADIUS.toString())
+    } else radiusArguments
+    args.size == 3 && args[1].isRadius() -> flags
+    args.size in 6..7 && args[4].isRadius() && (args.size == 6 || !args[5].startsWith("--")) -> flags
+    else -> emptyList()
+}
+
 internal fun suggestions(args: Array<out String>, canForce: Boolean): List<String> {
     val part = args.lastOrNull().orEmpty()
     val choices = when {
@@ -36,9 +51,8 @@ internal fun suggestions(args: Array<out String>, canForce: Boolean): List<Strin
             CLAIMS_ONLY in args -> emptyList()
             else -> queueEntityFlags.keys.filterNot { it in args.dropLast(1) }
         }
-        args[0] in listOf("r", "radius") && args.size == 2 -> listOf("0", "1", "2", "3", "5", "10", "15")
-        args[0] in listOf("r", "radius") && args.size in listOf(3, 6, 7) ->
-            if (canForce) listOf("--force", "--now") else listOf("--now")
+        args[0].lowercase() in radiusNames ->
+            radiusSuggestions(args, if (canForce) listOf("--force", "--now") else listOf("--now"))
         canForce && when (args[0]) {
             "preview", "region" -> args.size in 5..6
             "area" -> args.size in 7..8
@@ -50,12 +64,6 @@ internal fun suggestions(args: Array<out String>, canForce: Boolean): List<Strin
     return choices.filter { it.startsWith(part, ignoreCase = true) }
 }
 
-private val playerRadii = 0..15
-private val radiusArguments = playerRadii.map(Int::toString)
-private val radiusNames = listOf("r", "radius")
-
-private fun String.isPlayerRadius() = toIntOrNull()?.let { it in playerRadii } == true
-
 internal fun playerSuggestions(args: Array<out String>, canForce: Boolean): List<String> {
     val part = args.lastOrNull().orEmpty()
     val name = args.firstOrNull().orEmpty().lowercase()
@@ -64,9 +72,8 @@ internal fun playerSuggestions(args: Array<out String>, canForce: Boolean): List
         args.size <= 1 && part.isEmpty() -> listOf("0", "1", "2") + force
         args.size <= 1 -> radiusArguments + force +
             radiusNames + listOf("status", "admin", "cancel")
-        args.size == 2 && name in radiusNames -> radiusArguments
-        args.size == 2 && args[0].isPlayerRadius() -> force
-        args.size == 3 && name in radiusNames && args[1].isPlayerRadius() -> force
+        name in radiusNames -> radiusSuggestions(args, force)
+        args.size == 2 && args[0].isRadius() -> force
         else -> emptyList()
     }
     return choices.filter { it.startsWith(part, ignoreCase = true) }
@@ -98,12 +105,10 @@ internal data class RegenCommand(
             val args = command.args
             val local = args.size == 2
             require(local || (!shorthand && args.size in 5..6)) { "Используйте /regen [радиус] [--force]" }
-            val radius = args[if (local) 1 else 4]
-            require(radius.isPlayerRadius()) { "Радиус в чанках от 0 до 15" }
             if (!local) return command
             // The old /arcregen r N syntax used to be a preview. Do not silently turn it into a write.
             val immediate = !command.force && (!legacy || shorthand || command.now)
-            return command.copy(args = listOf(args[0].lowercase(), radius), now = immediate)
+            return command.copy(args = listOf(args[0].lowercase(), args[1]), now = immediate)
         }
 
         fun parse(input: Array<out String>): RegenCommand {
@@ -134,7 +139,11 @@ internal data class RegenCommand(
                 "--now" -> require(action == "radius") { "--now доступен только для radius" }
                 else -> error("Неизвестный флаг. Используйте --force или --now")
             }
-            return RegenCommand(action, input.dropLast(flags.size), flag == "--force", flag == "--now")
+            val args = input.dropLast(flags.size)
+            if (action == "radius" && (args.size == 2 || args.size in 5..6)) {
+                require(args[if (args.size == 2) 1 else 4].isRadius()) { RegenArea.RADIUS_HINT }
+            }
+            return RegenCommand(action, args, flag == "--force", flag == "--now")
         }
     }
 }

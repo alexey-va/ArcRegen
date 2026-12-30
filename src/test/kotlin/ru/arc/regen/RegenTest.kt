@@ -18,6 +18,7 @@ class RegenTest : FunSpec({
 
     test("automatic regeneration requires an explicit timer and reference") {
         config().rules shouldBe emptyList()
+        config("worlds: []\nmax-block-changes: 1\nmax-biome-changes: 0") shouldBe config()
         val rule = config("worlds: [{target: w, reference: r, inactivity-hours: 1}]").rules.single()
         rule.inactivity shouldBe 3600000L
         rule.expireContainers shouldBe false
@@ -120,7 +121,7 @@ class RegenTest : FunSpec({
                 }
             } as ChunkSnapshot
             fun diff(queued: Boolean) = TerrainDiff.compare(image(live), image(reference), 0, 4,
-                config(), Clip(0, 0, 0, 0), queued = queued)
+                Clip(0, 0, 0, 0), queued = queued)
             diff(true).size shouldBe 0
             diff(false).blocks.size shouldBe 4
             live.distance shouldBe 2
@@ -134,7 +135,7 @@ class RegenTest : FunSpec({
         }
     }
 
-    test("air variants never consume the change limit or hide a real block in the same section") {
+    test("air variants are skipped without hiding a real block in the same section") {
         MockBukkitTestRuntime.open().use {
             val air = Material.AIR.createBlockData()
             val cave = Material.CAVE_AIR.createBlockData()
@@ -148,7 +149,7 @@ class RegenTest : FunSpec({
             } as ChunkSnapshot
             for (queued in listOf(false, true)) {
                 val diff = TerrainDiff.compare(image(false), image(true), 0, 4,
-                    config().copy(maxBlocks = 1), Clip(2, 7, 2, 7), queued = queued)
+                    Clip(2, 7, 2, 7), queued = queued)
                 diff.blocks shouldBe listOf(Change(2, 3, 7, air, log))
                 val same = diff.copy(blocks = listOf(diff.blocks.single().copy(before = cave)))
                 same.digest() shouldBe diff.digest()
@@ -158,7 +159,32 @@ class RegenTest : FunSpec({
         }
     }
 
-    test("negative height, top corner, biome grid, limits and changed sculk") {
+    test("manual, forced and queued restores include all changes across a full-height chunk") {
+        MockBukkitTestRuntime.open().use {
+            fun image(type: Material, biome: Biome): ChunkSnapshot {
+                val data = type.createBlockData()
+                return Proxy.newProxyInstance(javaClass.classLoader, arrayOf(ChunkSnapshot::class.java)) { _, method, _ ->
+                    when (method.name) {
+                        "getX", "getZ" -> 0
+                        "getBlockData" -> data
+                        "getBiome" -> biome
+                        else -> error(method.name)
+                    }
+                } as ChunkSnapshot
+            }
+            val before = image(Material.AIR, Biome.PLAINS)
+            val source = image(Material.STONE, Biome.DESERT)
+            for ((force, queued) in listOf(true to false, false to false, false to true)) {
+                val diff = TerrainDiff.compare(before, source, -64, 320, force = force, queued = queued)
+                diff.blocks.size shouldBe 98_304
+                diff.biomes.size shouldBe 1_536
+                diff.blocks.last().y shouldBe 319
+                diff.biomes.last().y shouldBe 316
+            }
+        }
+    }
+
+    test("negative height, top corner, biome grid and changed sculk") {
         MockBukkitTestRuntime.open().use {
             val stone = Material.STONE.createBlockData()
             val marker = Material.MAGENTA_CONCRETE.createBlockData()
@@ -181,18 +207,18 @@ class RegenTest : FunSpec({
             }
             val a = image(true)
             val b = image(false)
-            val diff = TerrainDiff.compare(a, b, -4, 0, config())
+            val diff = TerrainDiff.compare(a, b, -4, 0)
             diff.blocks shouldBe listOf(Change(0, -4, 0, marker, stone), Change(15, -1, 15, marker, stone))
             diff.biomes shouldBe listOf(Change(8, -4, 4, Biome.DESERT, Biome.PLAINS))
-            TerrainDiff.compare(b, b, -4, 0, config()).size shouldBe 0
+            TerrainDiff.compare(b, b, -4, 0).size shouldBe 0
             val fixed = setOf(tileKey(0, -4, 0), tileKey(11, -1, 5))
-            val protected = TerrainDiff.compare(a, b, -4, 0, config(), preserved = fixed)
+            val protected = TerrainDiff.compare(a, b, -4, 0, preserved = fixed)
             protected.protectedTiles shouldBe 1
             protected.blocks shouldBe diff.blocks.takeLast(1)
             protected.biomes.size shouldBe 0
-            TerrainDiff.compare(a, b, -4, 0, config(), Clip(0, 0, 0, 0)).blocks shouldBe diff.blocks.take(1)
-            TerrainDiff.compare(a, b, -4, 0, config(), Clip(8, 4, 10, 7)).size shouldBe 0
-            TerrainDiff.compare(a, b, -4, 0, config(), Clip(8, 4, 11, 7)).biomes shouldBe diff.biomes
+            TerrainDiff.compare(a, b, -4, 0, Clip(0, 0, 0, 0)).blocks shouldBe diff.blocks.take(1)
+            TerrainDiff.compare(a, b, -4, 0, Clip(8, 4, 10, 7)).size shouldBe 0
+            TerrainDiff.compare(a, b, -4, 0, Clip(8, 4, 11, 7)).biomes shouldBe diff.biomes
             (diff.digest() == diff.copy(blocks = diff.blocks.reversed()).digest()) shouldBe false
             val drift = diff.copy(blocks = diff.blocks.drop(1), biomes = emptyList())
             (diff.digest() == drift.digest()) shouldBe false
@@ -200,42 +226,36 @@ class RegenTest : FunSpec({
             val changedTiles = diff.copy(containers = diff.blocks.take(1))
             (diff.digest(true) == changedTiles.digest(true)) shouldBe false
             (changedTiles.digest(true) == diff.copy(containers = diff.blocks.takeLast(1)).digest(true)) shouldBe false
-            (diff.digest() == TerrainDiff.compare(b, a, -4, 0, config()).digest()) shouldBe false
+            (diff.digest() == TerrainDiff.compare(b, a, -4, 0).digest()) shouldBe false
             shouldThrow<IllegalStateException> {
-                TerrainDiff.compare(a, b, -4, 0, config().copy(maxBlocks = 1))
-            }.message shouldBe "block_change_limit"
-            shouldThrow<IllegalStateException> {
-                TerrainDiff.compare(a, b, -4, 0, config().copy(maxBiomes = 0))
-            }.message shouldBe "biome_change_limit"
-            shouldThrow<IllegalStateException> {
-                TerrainDiff.compare(image(true, Material.SCULK_SENSOR), b, -4, 0, config())
+                TerrainDiff.compare(image(true, Material.SCULK_SENSOR), b, -4, 0)
             }.message shouldBe "block_entity"
 
             // A newly generated reference can have a nest in BlockData and an empty tile list.
             val nest = image(false, Material.BEE_NEST)
             val retry = TerrainDiff.compare(image(true, Material.SCULK_SENSOR), nest, -4, 0,
-                config().copy(maxBlocks = 1, maxBiomes = 0), tileTypes = setOf(Material.SCULK_SENSOR, Material.BEE_NEST),
+                tileTypes = setOf(Material.SCULK_SENSOR, Material.BEE_NEST),
                 queued = true, claimsOnly = true)
             retry.containers.single().before.material shouldBe Material.SCULK_SENSOR
             retry.containers.single().after.material shouldBe Material.BEE_NEST
             retry.blocks shouldBe diff.blocks.takeLast(1)
             retry.biomes shouldBe diff.biomes
             shouldThrow<IllegalArgumentException> {
-                TerrainDiff.compare(a, nest, -4, 0, config(), tileTypes = setOf(Material.BEE_NEST), claimsOnly = true)
+                TerrainDiff.compare(a, nest, -4, 0, tileTypes = setOf(Material.BEE_NEST), claimsOnly = true)
             }
             val tiles = setOf(Material.BEE_NEST, Material.BELL, Material.CHEST, Material.OAK_SIGN)
-            val forced = TerrainDiff.compare(a, nest, -4, 0, config(), tileTypes = tiles, force = true)
+            val forced = TerrainDiff.compare(a, nest, -4, 0, tileTypes = tiles, force = true)
             forced.blocks shouldBe diff.blocks.takeLast(1)
             forced.protectedTiles shouldBe 1
-            TerrainDiff.compare(nest, a, -4, 0, config(), tileTypes = tiles, force = true)
+            TerrainDiff.compare(nest, a, -4, 0, tileTypes = tiles, force = true)
                 .blocks shouldBe diff.blocks.takeLast(1).map { it.direction(true) }
             shouldThrow<IllegalStateException> {
-                TerrainDiff.compare(a, nest, -4, 0, config(), tileTypes = tiles)
+                TerrainDiff.compare(a, nest, -4, 0, tileTypes = tiles)
             }.message shouldBe "reference_block_entity"
             val chest = image(false, Material.CHEST)
-            TerrainDiff.compare(a, chest, -4, 0, config(), expireContainers = true, tileTypes = tiles, force = true)
+            TerrainDiff.compare(a, chest, -4, 0, expireContainers = true, tileTypes = tiles, force = true)
                 .containers.single().after.material shouldBe Material.CHEST
-            TerrainDiff.compare(a, chest, -4, 0, config(), tileTypes = tiles, force = true)
+            TerrainDiff.compare(a, chest, -4, 0, tileTypes = tiles, force = true)
                 .containers.size shouldBe 0
         }
     }

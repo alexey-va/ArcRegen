@@ -14,8 +14,6 @@ data class RegenSettings(
     val playerRadius: Int,
     val claimRadius: Int,
     val interval: Long,
-    val maxBlocks: Int,
-    val maxBiomes: Int,
     val tickNanos: Long,
     val legacyIris: Boolean,
     val boundOnly: Boolean,
@@ -84,8 +82,7 @@ data class RegenSettings(
                 }
             }
             return RegenSettings(rules, number("player-radius", 2, 0..32), number("claim-radius", 2, 0..8),
-                number("queue-interval-ticks", 40, 20..72000).toLong(), number("max-block-changes", 8192, 1..65536),
-                number("max-biome-changes", 64, 0..4096), number("tick-budget-ms", 2, 1..10) * 1_000_000L,
+                number("queue-interval-ticks", 40, 20..72000).toLong(), number("tick-budget-ms", 2, 1..10) * 1_000_000L,
                 flag("allow-legacy-iris"), flag("bound-worlds-only") || managed, flag("console-only"),
                 managed, flag("require-lands"), flag("require-worldguard"), required, flag("adaptive-queue"),
                 if (config.contains("queue-tick-budget-ms")) number("queue-tick-budget-ms", 10, 1..10) else null,

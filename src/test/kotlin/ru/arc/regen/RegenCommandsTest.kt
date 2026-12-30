@@ -61,7 +61,6 @@ class RegenCommandsTest : FunSpec({
             every { settings.consoleOnly } returns false
             every { settings.managedVanilla } returns true
             every { settings.rules } returns emptyList()
-            every { settings.maxBlocks } returns 1024
             every { settings.requireLands } returns true
             every { settings.requireWorldGuard } returns false
             every { engine.debug() } returns "CoreProtect=false stage=idle historyBlocker=unavailable"
@@ -86,7 +85,8 @@ class RegenCommandsTest : FunSpec({
         every { state.worldQueue.summary() } returns null
         route.execute(console, "arcregen", "DeBuG").apply {
             this shouldContain "tracked=72"
-            this shouldContain "maxBlocks=1024"
+            this shouldContain "maxRadius=100"
+            this shouldNotContain "maxBlocks="
             this shouldContain "запись доступна=false"
             this shouldContain "queue=running remaining=1/10"
         }

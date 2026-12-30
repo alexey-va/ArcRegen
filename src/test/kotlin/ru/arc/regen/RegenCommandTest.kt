@@ -36,11 +36,34 @@ class RegenCommandTest : FunSpec({
         RegenArea.radius(-16, 15, 0) shouldBe RegenArea.chunk(-1, 0)
         RegenArea.radius(16, 16, 2).count shouldBe 25
         RegenArea.radius(15, -16, 15).count shouldBe 961
-        for (invalid in listOf(-1, 16, Int.MIN_VALUE, Int.MAX_VALUE)) {
+        RegenArea.radius(-1, -17, 16).count shouldBe 1_089
+        for (invalid in listOf(-1, 101, Int.MIN_VALUE, Int.MAX_VALUE)) {
             shouldThrow<IllegalArgumentException> { RegenArea.radius(0, 0, invalid) }
         }
         shouldThrow<IllegalArgumentException> { RegenArea.radius(29_999_983, 0, 1) }
         shouldThrow<IllegalArgumentException> { RegenArea.radius(Int.MIN_VALUE, 0, 0) }
+    }
+
+    test("radius 100 covers whole chunks without widening area or region") {
+        val square = RegenArea.radius(-1, -17, 100)
+        square.width shouldBe 201
+        square.count shouldBe 40_401
+        square.chunk(world, 0) shouldBe ChunkId(world, -101, -102)
+        square.chunk(world, square.count / 2) shouldBe id
+        square.chunk(world, square.count - 1) shouldBe ChunkId(world, 99, 98)
+        square.clip(square.chunk(world, 0)) shouldBe Clip()
+        square.clip(square.chunk(world, square.count - 1)) shouldBe Clip()
+        RegenArea.area(-512, -512, -1, -1) shouldBe RegenArea.region(-1, -1)
+        shouldThrow<IllegalArgumentException> { RegenArea.area(-513, -512, -1, -1) }
+    }
+
+    test("the entire radius must fit inside both world edges") {
+        val edge = RegenArea.radius(-29_998_384, 29_998_383, 100)
+        edge.x1 shouldBe -29_999_984
+        edge.z2 shouldBe 29_999_983
+        shouldThrow<IllegalArgumentException> { RegenArea.radius(-29_998_385, 0, 100) }
+        shouldThrow<IllegalArgumentException> { RegenArea.radius(0, 29_998_384, 100) }
+        shouldThrow<IllegalArgumentException> { RegenArea.radius(Int.MAX_VALUE, 0, 100) }
     }
 
     test("queue exceptions are exact, independently selectable and require a confirmed resume") {
@@ -111,6 +134,8 @@ class RegenCommandTest : FunSpec({
         val ordinary = listOf(
             emptyList<String>() to listOf("radius", "0"),
             listOf("2") to listOf("radius", "2"),
+            listOf("16") to listOf("radius", "16"),
+            listOf("100") to listOf("radius", "100"),
             listOf("r", "2") to listOf("r", "2"),
             listOf("R", "15", "--now") to listOf("r", "15"),
         )
@@ -120,6 +145,8 @@ class RegenCommandTest : FunSpec({
         val forced = listOf(
             listOf("--force") to listOf("radius", "0"),
             listOf("2", "--force") to listOf("radius", "2"),
+            listOf("100", "--force") to listOf("radius", "100"),
+            listOf("R", "100", "--force") to listOf("r", "100"),
             listOf("radius", "2", "--force") to listOf("radius", "2"),
         )
         for ((input, args) in forced) {
@@ -147,11 +174,19 @@ class RegenCommandTest : FunSpec({
         }
         RegenCommand.parse(emptyArray()) shouldBe RegenCommand("status", emptyList(), force = false, now = false)
         RegenCommand.parse(arrayOf("radius", "vanilla", "-18", "2", "1")).now shouldBe false
+        val full = arrayOf("radius", "vanilla", "-17", "-1", "100", "original", "--force")
+        val expected = RegenCommand("radius", full.dropLast(1), force = true, now = false)
+        RegenCommand.parse(full) shouldBe expected
+        RegenCommand.parsePlayer(full) shouldBe expected
+        shouldThrow<IllegalArgumentException> {
+            RegenCommand.parse(arrayOf("radius", "vanilla", "-17", "-1", "101", "--force"))
+        }.message shouldBe "Радиус — от 0 до 100 чанков"
     }
 
     test("player radius rejects invalid numbers, surplus arguments and mixed modes") {
         for (line in listOf(
-            "-1", "16", "2147483648", "2.5", "2 extra", "2 1 2 3", "--force 2",
+            "-1", "101", "101 --force", "r 101", "radius vanilla 1 2 101 --force",
+            "2147483648", "2.5", "2 extra", "2 1 2 3", "--force 2",
             "r", "r 2 extra", "radius x", "radius vanilla 1 2 -1", "radius vanilla 1 2 2147483648",
             "radius vanilla 1 2 1 original extra", "--force --force", "2 --force --now", "r 2 --now --force",
         )) {
@@ -164,11 +199,24 @@ class RegenCommandTest : FunSpec({
         val numbers = listOf("0", "1", "2")
         playerSuggestions(emptyArray(), false) shouldBe numbers
         playerSuggestions(arrayOf(""), true) shouldBe numbers + "--force"
-        playerSuggestions(arrayOf("R", "1"), false) shouldBe listOf("1", "10", "11", "12", "13", "14", "15")
+        playerSuggestions(arrayOf("R", "1"), false) shouldBe listOf("1") + (10..19).map(Int::toString) + "100"
+        playerSuggestions(arrayOf("10"), false) shouldBe listOf("10", "100")
+        playerSuggestions(arrayOf("101"), true) shouldBe emptyList()
         playerSuggestions(arrayOf("2", "--f"), true) shouldBe listOf("--force")
         playerSuggestions(arrayOf("2", "--f"), false) shouldBe emptyList<String>()
         playerSuggestions(arrayOf("radius", "2", "--"), true) shouldBe listOf("--force")
-        playerSuggestions(arrayOf("r", "16", ""), true) shouldBe emptyList<String>()
+        playerSuggestions(arrayOf("r", "16", ""), true) shouldBe listOf("--force")
+        playerSuggestions(arrayOf("100", "--"), true) shouldBe listOf("--force")
+        playerSuggestions(arrayOf("100", "--"), false) shouldBe emptyList()
+        playerSuggestions(arrayOf("r", "101", ""), true) shouldBe emptyList()
+        suggestions(arrayOf("radius", "100"), true) shouldBe listOf("100")
+        val full = arrayOf("radius", "vanilla", "-17", "-1")
+        suggestions(full + "10", true) shouldBe listOf("10", "100")
+        playerSuggestions(full + "100", false) shouldBe listOf("100")
+        suggestions(full + "100" + "--", true) shouldBe listOf("--force", "--now")
+        suggestions(full + "101" + "--", true) shouldBe emptyList()
+        playerSuggestions(full + "100" + "original" + "--", true) shouldBe listOf("--force")
+        playerSuggestions(full + "100" + "--force" + "", true) shouldBe emptyList()
         playerSuggestions(arrayOf("sta"), true) shouldBe listOf("status")
         playerSuggestions(arrayOf("deb"), false) shouldBe emptyList()
         playerSuggestions(arrayOf("ad"), false) shouldBe listOf("admin")

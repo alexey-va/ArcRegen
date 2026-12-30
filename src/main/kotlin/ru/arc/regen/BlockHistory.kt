@@ -163,7 +163,7 @@ internal fun supportsHistoryQueue(version: String, api: Int): Boolean =
 // inventory before a write can fail, and the block API alone does not capture sign text.
 private object HistoryQueue : Queue() {
     val pending get() = Consumer.getConsumerSize(0) + Consumer.getConsumerSize(1)
-    // Two full replacements at the default 8192-block cap. Finish the current chunk before waiting.
+    // Apply backpressure between chunks so a backlog never interrupts a write in progress.
     val busy get() = ConfigHandler.pauseConsumer || !ConfigHandler.databaseReachable || pending >= 32_768
 
     fun checkSettings(old: BlockState) {

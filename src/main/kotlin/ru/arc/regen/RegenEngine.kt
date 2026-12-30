@@ -363,11 +363,12 @@ internal class RegenEngine(
         var cancelled = false
         private var done = 0
         private var affected = 0
-        private var blocks = 0
-        private var biomes = 0
-        private var containers = 0
-        private var kept = 0
-        private var protectedTiles = 0
+        // A 201 by 201 selection can cover more than Int.MAX_VALUE blocks.
+        private var blocks = 0L
+        private var biomes = 0L
+        private var containers = 0L
+        private var kept = 0L
+        private var protectedTiles = 0L
 
         fun progress() = "$mode · проверено $done из $total"
 
@@ -389,8 +390,8 @@ internal class RegenEngine(
 
         fun summary(state: String): String {
             val reasons = if (skips.isEmpty()) "" else skips.entries.joinToString(", ", " (", ")") { "${it.key}=${it.value}" }
-            val preserved = if (kept == 0) "" else ", оставлено частей контейнеров=$kept"
-            val fixed = if (protectedTiles == 0) "" else ", сохранено служебных блоков=$protectedTiles"
+            val preserved = if (kept == 0L) "" else ", оставлено частей контейнеров=$kept"
+            val fixed = if (protectedTiles == 0L) "" else ", сохранено служебных блоков=$protectedTiles"
             val forced = if (selection.force) " --force" else ""
             return "$state$forced ${target.name} ${selection.area.label}, проверено=$done/$total, " +
                 "чанков с изменениями=$affected, блоков=$blocks, " +
@@ -784,7 +785,7 @@ internal class RegenEngine(
                             "Wrong chunk snapshot"
                         }
                         val diff = chunkData("comparison") {
-                            TerrainDiff.compare(a, ref.snapshot, bottom, top, settings, window, includeContainers,
+                            TerrainDiff.compare(a, ref.snapshot, bottom, top, window, includeContainers,
                                 fixed, tileTypes, force, queued, claimsOnly)
                         }
                         diff to if (detailed) diff.digest() else ""
@@ -1117,7 +1118,6 @@ internal class RegenEngine(
             "chunk_unavailable" -> "Не загрузился чанк мира"
             "container_unavailable" -> "Недоступный контейнер"
             "outside_border" -> "За границей мира"
-            "block_change_limit", "biome_change_limit" -> "Превышен лимит изменений"
             else -> "Чанк недоступен"
         }
 
@@ -1127,7 +1127,7 @@ internal class RegenEngine(
             "activity", "claims_changed", "recent_activity", "history_warmup", "container_boundary", "container_viewed",
             "container_unavailable", "containers_changed", "sign_unavailable", "sign_protected",
             "changed_after_preview", "changed_during_work", "outside_border",
-            "not_generated", "chunk_unavailable", "reference_unavailable", "block_change_limit", "biome_change_limit",
+            "not_generated", "chunk_unavailable", "reference_unavailable",
         )
     }
 }

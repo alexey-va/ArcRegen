@@ -81,7 +81,7 @@ data class TerrainDiff(
     companion object {
         fun compare(
             before: ChunkSnapshot, source: ChunkSnapshot, bottom: Int, top: Int,
-            settings: RegenSettings, clip: Clip = Clip(), expireContainers: Boolean = false,
+            clip: Clip = Clip(), expireContainers: Boolean = false,
             preserved: Set<Int> = emptySet(), tileTypes: Set<Material> = emptySet(), force: Boolean = false,
             queued: Boolean = false, claimsOnly: Boolean = false,
         ): TerrainDiff {
@@ -126,7 +126,6 @@ data class TerrainDiff(
                     skipped++
                 } else {
                     check(!naturalSculk(a.material) && !naturalSculk(b.material)) { "block_entity" }
-                    check(blocks.size + containers.size < settings.maxBlocks) { "block_change_limit" }
                     val change = Change(x, y, z, a, b)
                     if (expireContainers && (ContainerEdits.isContainer(a.material) || ContainerEdits.isContainer(b.material))) {
                         containers.add(change)
@@ -143,7 +142,6 @@ data class TerrainDiff(
                         // Equal block states bypass the diff above. Only inspect the
                         // 64 positions of a biome cell which would otherwise be changed.
                         if (!claimsOnly && tileTypes.isNotEmpty() && (hasTile(before, x, y, z, tileTypes) || hasTile(source, x, y, z, tileTypes))) continue
-                        check(claimsOnly || biomes.size < settings.maxBiomes) { "biome_change_limit" }
                         biomes.add(Change(x, y, z, old, fresh))
                     }
                 }

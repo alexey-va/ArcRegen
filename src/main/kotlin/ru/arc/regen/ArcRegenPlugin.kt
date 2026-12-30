@@ -182,8 +182,8 @@ class ArcRegenPlugin : JavaPlugin() {
             else -> {
                 if (sender is Player) {
                     reply("/arcregen admin — сводка восстановления")
-                    reply(if (sender.mayRestore(true)) "/regen [радиус] · с обходом — повторите с --force"
-                        else "/regen [радиус] · от 0 до 15 чанков")
+                    reply("/regen [радиус] · от 0 до ${RegenArea.MAX_RADIUS} чанков")
+                    if (sender.mayRestore(true)) reply("Для обхода приватов повторите с --force")
                     return
                 }
                 listOf("radius", "preview", "area", "region").forEach { reply(syntax(it)) }
@@ -206,7 +206,7 @@ class ArcRegenPlugin : JavaPlugin() {
     private fun syntax(action: String) = when (action) {
         "area" -> "/arcregen area <мир> <X1> <Z1> <X2> <Z2> [эталон]"
         "region" -> "/arcregen region <мир> <регион_X> <регион_Z> [эталон]"
-        "radius" -> "/arcregen radius <мир> <блок_X> <блок_Z> <радиус> [эталон]"
+        "radius" -> "/arcregen radius <мир> <блок_X> <блок_Z> <радиус 0–${RegenArea.MAX_RADIUS}> [эталон]"
         else -> "/arcregen preview <мир> <чанк_X> <чанк_Z> [эталон]"
     }
 

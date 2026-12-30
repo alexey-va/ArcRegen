@@ -94,7 +94,7 @@ internal class RegenCommands(
     private fun debug(reply: (String) -> Unit) {
         val settings = state.settings
         reply("version=$version ready=${state.ready} rules=${settings.rules.size} managedVanilla=${settings.managedVanilla} " +
-            "tracked=${if (state.ready) state.tracked else "unavailable"} maxBlocks=${settings.maxBlocks} " +
+            "tracked=${if (state.ready) state.tracked else "unavailable"} maxRadius=${RegenArea.MAX_RADIUS} " +
             "requireLands=${settings.requireLands} requireWorldGuard=${settings.requireWorldGuard}")
         reply("запись доступна=${state.ready && state.engine.writeBlocker == null}, ${state.engine.debug()}")
         reply(if (state.ready) state.worldQueue.debug() else "queue=unavailable")
