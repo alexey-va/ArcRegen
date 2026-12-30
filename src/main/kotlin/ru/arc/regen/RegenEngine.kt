@@ -38,10 +38,10 @@ internal class RegenEngine(
     private val references: VanillaReferences,
     private val wilderness: ActivityLedger,
     private val restored: (ChunkId) -> Unit,
+    private val history: BlockHistory? = openHistory(plugin),
 ) {
     private val guards = ChunkGuards(plugin)
     val blockProviders = BlockProviders(plugin.server, settings.blockProviders)
-    private val history = openHistory(plugin)
     val historyHealthy get() = history?.healthy == true
     val writeBlocker get() = when {
         history?.ready != true -> HISTORY_UNAVAILABLE
@@ -121,7 +121,7 @@ internal class RegenEngine(
     fun status(owner: String): String {
         waiting?.takeIf { it.owner == owner }?.let { return it.waitingStatus() }
         if (queueBusy) return "Идёт фоновое восстановление"
-        active?.let { return it.summary(if (it.cancelled) "Остановка" else it.mode) }
+        active?.let { return it.summary(if (it.cancelled) "Остановка" else it.phase) }
         return pending.get(owner)?.let { "Ваша проверка — ${it.overview}" } ?: "Последнее задание — $last"
     }
 
@@ -129,7 +129,7 @@ internal class RegenEngine(
 
     fun debug() = (history?.status() ?: "CoreProtect=false") +
         ", ${blockProviders.debug()}, FAWE=${fawe?.isEnabled == true}, задание=${progress() ?: "нет"}" +
-        " stage=${active?.current?.stage() ?: if (active == null) "idle" else "between_chunks"}" +
+        " stage=${active?.stage() ?: "idle"}" +
         " manualWaiting=${waiting != null} preloads=${preloads.size} tickBudgetNs=$budgetNanos" +
         " historyBlocker=" + when (writeBlocker) {
             null -> "none"
@@ -154,7 +154,7 @@ internal class RegenEngine(
     fun prompt(owner: String, reply: (String) -> Unit) {
         if (active?.owner == owner || waiting?.owner == owner) return
         val plan = pending.get(owner) ?: return
-        writeBlocker?.let { return reply(it) }
+        if (history?.ready != true) return reply(HISTORY_UNAVAILABLE)
         if (plan.repeatCommand != null) {
             if (!plan.selection.force) {
                 reply("Подходит чанков — ${plan.approved.size}. Повторите ${plan.repeatCommand}")
@@ -276,7 +276,7 @@ internal class RegenEngine(
     private fun start(batch: Batch) {
         check(!closed) { "ArcRegen останавливается" }
         batch.checkAuthority()
-        if (!batch.previewOnly && batch.queuedAt == null) writeBlocker?.let { error(it) }
+        if (!batch.previewOnly && batch.queuedAt == null) check(history?.ready == true) { HISTORY_UNAVAILABLE }
         if (batch.owner != null && active != null && active?.owner == null && waiting == null) {
             waiting = batch
             batch.reply(batch.waitingStatus())
@@ -372,7 +372,10 @@ internal class RegenEngine(
         private var kept = 0L
         private var protectedTiles = 0L
 
-        fun progress() = "$mode · проверено $done из $total"
+        private var waitingForHistory = false
+        val phase get() = if (waitingForHistory) HISTORY_BUSY else mode
+        fun stage() = current?.stage() ?: if (waitingForHistory) "waiting_history" else "between_chunks"
+        fun progress() = "$phase · проверено $done из $total"
 
         fun waitingStatus() = "Запрос принят · чанков $total. Начнётся после текущего фонового чанка. /regen cancel"
 
@@ -400,15 +403,35 @@ internal class RegenEngine(
                 "заменяемых контейнеров=$containers$preserved$fixed, ячеек биомов=$biomes, пропущено=${skips.values.sum()}$reasons"
         }
 
+        // Wait outside Job so there is no chunk ticket, timeout or stale snapshot to retain.
+        // Keep ownership and the same index until the consumer is ready for another chunk.
+        private fun waitForHistory() {
+            waitingForHistory = true
+            scope.runLater(1L, ::next)
+        }
+
         fun next() {
             if (closed || active !== this) return
             if (cancelled || done == total) return finish()
+            if (waitingForHistory) {
+                try {
+                    checkAuthority()
+                } catch (failure: IllegalStateException) {
+                    return finish(failure.message ?: "Нет доступа")
+                }
+            }
+            if (!previewOnly && queuedAt == null) {
+                if (history?.ready != true) return finish(HISTORY_UNAVAILABLE)
+                if (history.congested) return waitForHistory()
+            }
+            waitingForHistory = false
             val id = keys?.get(done) ?: selection.area.chunk(selection.target, done)
             val job = Job(this, id)
             current = job
             job.run { failure ->
                 current = null
                 if (closed || active !== this) return@run
+                if (failure == null && job.retryAfterHistory) return@run waitForHistory()
                 done++
                 val diff = job.result
                 val code = failure?.message
@@ -533,7 +556,7 @@ internal class RegenEngine(
             if (actor == null) reply(last)
             else if (!confirm || repeatCommand == null) reply(lastBrief)
             if (confirm) {
-                writeBlocker?.let { return reply(it) }
+                if (history?.ready != true) return reply(HISTORY_UNAVAILABLE)
                 val next = Preview(selection, approved, checkNotNull(owner), claims = claims, overview = last, repeatCommand = repeatCommand)
                 touched.forEach(next::touch)
                 pending.save(next)
@@ -577,6 +600,8 @@ internal class RegenEngine(
         private val leases = mutableListOf<PaperChunkTicketLease>()
         private var work: CompletableFuture<Unit>? = null
         var interrupted = false
+        var retryAfterHistory = false
+            private set
         var written = 0
         var reverted = 0
         var undoBlocker: String? = null
@@ -834,9 +859,12 @@ internal class RegenEngine(
             // A Bukkit plugin ticket promotes a chunk to entity-ticking and can generate neighbours.
             // Only pin the target when the verified changes are actually going to be written.
             if (written == 0) {
-                // WorldQueue already admitted this one chunk. A late backlog should delay the next
-                // poll, not turn an otherwise healthy confirmed pass into a persistent manual pause.
-                if (batch.queuedAt == null) check(!history.congested) { HISTORY_BUSY }
+                // Pressure can appear during comparison. Finish this attempt without edits.
+                // WorldQueue already admitted its single chunk and paces the next poll itself.
+                if (batch.queuedAt == null && history.congested) {
+                    retryAfterHistory = true
+                    return true
+                }
                 retain(chunk)
                 checkTarget()
             }

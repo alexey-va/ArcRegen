@@ -14,6 +14,80 @@ import java.util.BitSet
 import java.util.concurrent.TimeUnit
 
 class ManualPriorityTest : FunSpec({
+    test("manual work waits between chunks without a timeout, rechecks activity and remains cancellable") {
+        MockBukkitTestRuntime.open().use { paper ->
+            val world = paper.addSimpleWorld("vanilla")
+            val source = paper.addSimpleWorld("reference")
+            val plugin = paper.createSimplePlugin("TestRegen")
+            val player = paper.addPlayer("Builder")
+            val owner = player.uniqueId.toString()
+            val permission = player.addAttachment(plugin)
+            permission.setPermission(ADMIN, true)
+            val scheduled = ArrayDeque<Runnable>()
+            val tasks = LifecycleTaskScope(mockk<TaskScheduler> {
+                every { runLater(any(), any()) } answers {
+                    if (firstArg<Long>() == 1L) scheduled.addLast(secondArg())
+                    mockk<ScheduledTask>(relaxed = true)
+                }
+            })
+            var available = true
+            var pressured = true
+            val history = mockk<BlockHistory> {
+                every { ready } answers { available }
+                every { congested } answers { pressured }
+                every { status() } returns "CoreProtect"
+            }
+            val settings = RegenSettings.read(YamlConfiguration().apply { set("worlds", emptyList<String>()) })
+            val engine = RegenEngine(plugin, tasks, settings, mockk(), mockk(), mockk(), {}, history)
+            val selection = Selection(world.uid, source.uid, RegenArea.radius(128, 128, 0), radius = true)
+            val messages = mutableListOf<String>()
+            fun request() = engine.immediate(selection, owner, messages::add)
+            fun tick() = scheduled.removeFirst().run()
+            try {
+                request()
+                repeat(2401) { tick() }
+                engine.manualBusy shouldBe true
+                engine.status(owner).contains("Ждём CoreProtect") shouldBe true
+                engine.progress() shouldBe "Ждём CoreProtect · проверено 0 из 1"
+                tasks.trackedTaskCount() shouldBe 1
+                scheduled.size shouldBe 1
+                // A fresh user edit during the wait must still invalidate the original work.
+                engine.changed(selection.area.chunk(world.uid, 0))
+                pressured = false
+                tick()
+                engine.progress() shouldBe "Восстановление · проверено 0 из 1"
+                tick()
+                engine.manualBusy shouldBe false
+                engine.status(owner).contains("activity=1") shouldBe true
+
+                pressured = true
+                request()
+                engine.cancel(owner)
+                tick()
+                engine.manualBusy shouldBe false
+                scheduled.size shouldBe 0
+
+                request()
+                permission.setPermission(ADMIN, false)
+                tick()
+                messages.last().contains("потерял доступ") shouldBe true
+                engine.manualBusy shouldBe false
+                permission.setPermission(ADMIN, true)
+
+                request()
+                available = false
+                tick()
+                messages.last().contains(HISTORY_UNAVAILABLE) shouldBe true
+                engine.manualBusy shouldBe false
+                shouldThrow<IllegalStateException> { request() }.message shouldBe HISTORY_UNAVAILABLE
+                scheduled.size shouldBe 0
+            } finally {
+                engine.closeAsync().get(5, TimeUnit.SECONDS)
+                tasks.close()
+            }
+        }
+    }
+
     test("a manual preview reserves the next turn and can be cancelled or revoked before handoff") {
         MockBukkitTestRuntime.open().use { paper ->
             val world = paper.addSimpleWorld("vanilla")
@@ -32,7 +106,7 @@ class ManualPriorityTest : FunSpec({
                 }
             })
             val settings = RegenSettings.read(YamlConfiguration().apply { set("worlds", emptyList<String>()) })
-            val engine = RegenEngine(plugin, tasks, settings, mockk(), mockk(), mockk()) {}
+            val engine = RegenEngine(plugin, tasks, settings, mockk(), mockk(), mockk(), {})
             try {
                 val plan = QueuePlan(world.uid, source.uid, 1, listOf(SavedRegion(0, 0, BitSet().apply { set(0) })),
                     0, 0, 0, 1)

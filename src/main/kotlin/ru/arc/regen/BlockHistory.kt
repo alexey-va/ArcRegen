@@ -23,7 +23,7 @@ import java.util.logging.Level
 import java.util.logging.Logger
 
 internal const val HISTORY_UNAVAILABLE = "Запись остановлена. Проверьте CoreProtect и api-enabled, затем перезапустите ArcRegen"
-internal const val HISTORY_BUSY = "Ожидание записи CoreProtect. Проверьте /co status и повторите после снятия паузы или разгрузки очереди"
+internal const val HISTORY_BUSY = "Ждём CoreProtect"
 
 // Keep previews, activity tracking and diagnostics available even if the provider failed to load.
 internal fun openHistory(plugin: Plugin): BlockHistory? {
