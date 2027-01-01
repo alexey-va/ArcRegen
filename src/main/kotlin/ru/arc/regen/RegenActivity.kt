@@ -93,7 +93,7 @@ internal class RegenActivity(
                             if (monitored.any { it.uid == id.world }) wilderness.touch(id, now)
                         }
                         early.clear()
-                        worldQueue.attach(queue)
+                        worldQueue.attach(queue, saved.first)
                         ready = true
                         onReady()
                     }

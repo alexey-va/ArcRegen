@@ -106,7 +106,7 @@ class QueuePlanTest : FunSpec({
                 val file = queueStore(root)
                 file.write(old)
                 val bytes = Files.readAllBytes(file.path)
-                queue.attach(queue.load().get(5, SECONDS))
+                queue.attach(queue.load().get(5, SECONDS), mockk())
                 queue.holdsAutomatic shouldBe true
                 queue.status().contains("queue rebuild") shouldBe true
                 shouldThrow<IllegalStateException> {
@@ -249,20 +249,22 @@ class QueuePlanTest : FunSpec({
         val last = plan().advance(0, QueueResult.SKIPPED).advance(1023, QueueResult.CHANGED)
             .advance(2063, QueueResult.UNCHANGED)
         val pending = last.advance(2081, QueueResult.DEFERRED)
-        for (runnable in listOf(last, pending)) {
-            val running = runnable.copy(running = true)
-            val bytes = encodePlan(running)
-            String(bytes, 0, 4) shouldBe "ARQ3"
-            decodePlan(bytes) shouldBe running
-            bytes[3] = '1'.code.toByte()
-            shouldThrow<IllegalArgumentException> { decodePlan(bytes) }
-        }
-        for (stopped in listOf(last.advance(2081, QueueResult.CHANGED), pending.advance(2081, QueueResult.DEFERRED))) {
-            val bytes = encodePlan(stopped)
-            bytes[3] = '3'.code.toByte()
-            val checksum = CRC32C().apply { update(bytes, 0, bytes.size - 4) }
-            ByteBuffer.wrap(bytes).putInt(bytes.size - 4, checksum.value.toInt())
-            shouldThrow<IllegalArgumentException> { decodePlan(bytes) }
+        for ((mode, tag) in listOf(QueueMode.NORMAL to "ARQ3", QueueMode.CLAIMS_ONLY to "ARQ4")) {
+            for (runnable in listOf(last, pending)) {
+                val running = runnable.copy(mode = mode)
+                val bytes = encodePlan(running)
+                String(bytes, 0, 4) shouldBe tag
+                decodePlan(bytes) shouldBe running
+                bytes[3] = '1'.code.toByte()
+                shouldThrow<IllegalArgumentException> { decodePlan(bytes) }
+            }
+            for (stopped in listOf(last.advance(2081, QueueResult.CHANGED), pending.advance(2081, QueueResult.DEFERRED))) {
+                val bytes = encodePlan(stopped)
+                bytes[3] = tag.last().code.toByte()
+                val checksum = CRC32C().apply { update(bytes, 0, bytes.size - 4) }
+                ByteBuffer.wrap(bytes).putInt(bytes.size - 4, checksum.value.toInt())
+                shouldThrow<IllegalArgumentException> { decodePlan(bytes) }
+            }
         }
     }
 

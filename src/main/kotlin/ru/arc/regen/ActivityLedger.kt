@@ -62,19 +62,20 @@ class ActivityLedger(root: Path, private val limit: Int = 100_000) {
 
     val size: Int get() = entries.size
 
-    /** Durably mark an open session before tracking. After a crash, age retained keys from this startup. */
+    /** Return the previous shutdown marker, but durably mark this session open before tracking. */
     fun load(): CompletableFuture<Snapshot> {
         check(!started && closing == null) { "Activity ledger cannot load" }
         loading?.let { return it.copy() }
         val loaded = io.submit {
             val previous = store.loadOrNull() ?: Snapshot(true, emptyList(), emptyMap())
-            val opened = if (previous.clean) previous.copy(clean = false) else {
+            val recovered = if (previous.clean) previous else {
                 // Both retained and missing keys may have changed after the last flush.
                 val recoveredAt = System.currentTimeMillis()
                 Snapshot(false, previous.activity.map { it.copy(last = maxOf(it.last, recoveredAt)) },
                     previous.coverage.mapValues { maxOf(it.value, recoveredAt) })
             }
-            store.write(opened)
+            store.write(recovered.copy(clean = false))
+            recovered
         }
         loading = loaded
         return loaded.copy()

@@ -57,7 +57,7 @@ class WorldQueueTest : FunSpec({
                 shouldThrow<IllegalArgumentException> { command(args, setOf(EntityType.PIG), true) {} }
                 command(args, onlyClaims = true) {}
                 flush()
-                saved().running shouldBe false
+                saved().running shouldBe true
                 tick()
                 complete(QueueResult.WAIT_FOR_PLAYER)
                 flush()
@@ -108,7 +108,7 @@ class WorldQueueTest : FunSpec({
         }
     }
 
-    test("claims-only can resume a deferred retry without expanding the mask or surviving a restart") {
+    test("claims-only continues at the saved retry after restart and stops after exhausting the mask") {
         withQueue {
             val args = listOf("queue", "resume", "vanilla", legacy.id)
             val partial = legacy.advance(0, QueueResult.DEFERRED).advance(1, QueueResult.CHANGED)
@@ -121,7 +121,7 @@ class WorldQueueTest : FunSpec({
                 command(args, onlyClaims = true) {}
                 flush()
                 status().contains(CLAIMS_ONLY) shouldBe true
-                saved().running shouldBe false
+                saved().running shouldBe true
                 tick()
                 complete(QueueResult.WAIT_FOR_PLAYER)
                 status().contains("выхода игрока") shouldBe true
@@ -136,16 +136,18 @@ class WorldQueueTest : FunSpec({
                 flush()
             }
             session {
-                status().contains(CLAIMS_ONLY) shouldBe false
-                saved().running shouldBe false
-                tick()
+                status().contains(CLAIMS_ONLY) shouldBe true
+                saved().running shouldBe true
                 issued shouldBe listOf(0, 0)
-                resume()
-                flush()
                 tick()
                 complete(QueueResult.DEFERRED)
                 flush()
                 saved().remaining shouldBe 1
+                saved().running shouldBe false
+            }
+            session {
+                tick()
+                issued shouldBe listOf(0, 0, 2)
                 command(args, onlyClaims = true) {}
                 flush()
                 tick()
@@ -154,8 +156,101 @@ class WorldQueueTest : FunSpec({
                 status().contains(CLAIMS_ONLY) shouldBe false
             }
             issued shouldBe listOf(0, 0, 2, 2)
-            claimsOnlyRuns shouldBe listOf(true, true, false, true)
+            claimsOnlyRuns shouldBe listOf(true, true, true, true)
             saved().remaining shouldBe 0
+        }
+    }
+
+    test("a confirmed claims-only pass survives two clean restarts even with an older history gap") {
+        withQueue {
+            store.write(legacy)
+            session(clean = false) {}
+            session {
+                shouldThrow<IllegalStateException> { resume() }
+                resumeClaims()
+                flush()
+                tick()
+                complete(QueueResult.CHANGED)
+            }
+            session {
+                debug().contains("claimsOnly=true") shouldBe true
+                every { engine.writeBlocker } returns HISTORY_BUSY
+                tick()
+                issued shouldBe listOf(0)
+                every { engine.writeBlocker } returns null
+                tick()
+                complete(QueueResult.UNCHANGED)
+            }
+            session {
+                status().contains(CLAIMS_ONLY) shouldBe true
+                tick()
+                complete(QueueResult.CHANGED)
+                flush()
+            }
+            session { tick() }
+            issued shouldBe listOf(0, 1, 2)
+            claimsOnlyRuns shouldBe listOf(true, true, true)
+            saved().running shouldBe false
+            saved().remaining shouldBe 0
+        }
+    }
+
+    test("claims-only requires both a clean ledger for this world and the same working protections on restart") {
+        withQueue {
+            val running = legacy.copy(mode = QueueMode.CLAIMS_ONLY)
+            fun refused(reason: String) {
+                session {
+                    status().contains(reason) shouldBe true
+                    tick()
+                }
+                saved() shouldBe legacy
+                issued shouldBe emptyList()
+            }
+            store.write(running)
+            refused("штатной остановки") // No ledger at all.
+            store.write(running)
+            session(clean = false) { status().contains(CLAIMS_ONLY) shouldBe true }
+            refused("штатной остановки")
+            store.write(running)
+            every { engine.blockProviders.names() } returns setOf("ArcCivs")
+            refused("queue rebuild")
+            every { engine.blockProviders.names() } returns emptySet()
+            store.write(running)
+            every { engine.requireClaimsOnlySupport() } throws IllegalStateException("missing snapshot API")
+            refused("missing snapshot API")
+            session { tick() }
+            issued shouldBe emptyList()
+        }
+    }
+
+    test("a paused or halted claims-only job cannot revive on restart, even after a late success") {
+        withQueue {
+            store.write(legacy)
+            session {
+                resumeClaims()
+                pause()
+            }
+            saved() shouldBe legacy
+            session {
+                tick()
+                resumeClaims()
+                flush()
+                tick()
+                pause()
+                complete(QueueResult.CHANGED)
+            }
+            saved() shouldBe legacy.advance(0, QueueResult.CHANGED)
+            session {
+                tick()
+                resumeClaims()
+                flush()
+                tick()
+                complete(QueueResult.HALT)
+            }
+            session { tick() }
+            saved() shouldBe legacy.advance(0, QueueResult.CHANGED)
+            issued shouldBe listOf(0, 1)
+            claimsOnlyRuns shouldBe listOf(true, true)
         }
     }
 
@@ -198,7 +293,7 @@ class WorldQueueTest : FunSpec({
 
     test("reload takes effect at the next admission without restarting the current job or changing a pause") {
         withQueue {
-            store.write(legacy.copy(running = true))
+            store.write(legacy.copy(mode = QueueMode.NORMAL))
             session(adaptive = true) {
                 val config = root.resolve("config.yml")
                 val binding = "managed-vanilla: true\nworlds: [{target: vanilla, reference: reference, inactivity-hours: 720}]\n"
@@ -249,7 +344,7 @@ class WorldQueueTest : FunSpec({
 
     test("CoreProtect pressure waits without advancing or losing the confirmed queue") {
         withQueue {
-            store.write(legacy.copy(running = true))
+            store.write(legacy.copy(mode = QueueMode.NORMAL))
             session {
                 every { engine.writeBlocker } returns HISTORY_BUSY
                 repeat(5) { tick() }
@@ -266,7 +361,7 @@ class WorldQueueTest : FunSpec({
 
     test("adaptive jobs respect the busy engine, checkpoint and manual pause without changing a saved pass") {
         withQueue {
-            store.write(legacy.copy(running = true))
+            store.write(legacy.copy(mode = QueueMode.NORMAL))
             session(adaptive = true) {
                 pollTicks shouldBe 1L
                 every { engine.busy } returns true
@@ -307,7 +402,7 @@ class WorldQueueTest : FunSpec({
     test("a job completed inside the adaptive poll can pause or checkpoint before the next admission") {
         for (result in listOf(QueueResult.HALT, QueueResult.DEFERRED, QueueResult.CHANGED)) {
             withQueue {
-                store.write(legacy.copy(running = true))
+                store.write(legacy.copy(mode = QueueMode.NORMAL))
                 session(adaptive = true) {
                     every { engine.busy } returns true
                     repeat(500) { tick() }
@@ -360,7 +455,7 @@ class WorldQueueTest : FunSpec({
                 tick()
                 complete(QueueResult.CHANGED)
             }
-            saved() shouldBe legacy.advance(0, QueueResult.CHANGED).copy(running = true)
+            saved() shouldBe legacy.advance(0, QueueResult.CHANGED).copy(mode = QueueMode.NORMAL)
             session {
                 tick()
                 complete(QueueResult.UNCHANGED)
@@ -444,7 +539,7 @@ class WorldQueueTest : FunSpec({
 
     test("a late job completion cannot restore permission after a pause or supersede the newer cursor") {
         withQueue {
-            store.write(legacy.copy(running = true))
+            store.write(legacy.copy(mode = QueueMode.NORMAL))
             session {
                 tick()
                 pause()
@@ -461,7 +556,7 @@ class WorldQueueTest : FunSpec({
 
     test("an interrupted first position stays recoverable and a halt is a persistent pause") {
         withQueue {
-            store.write(legacy.copy(running = true))
+            store.write(legacy.copy(mode = QueueMode.NORMAL))
             session { tick() }
             session {
                 tick()
@@ -482,7 +577,7 @@ class WorldQueueTest : FunSpec({
         withQueue {
             for (p in listOf(legacy, legacy.advance(0, QueueResult.DEFERRED).advance(1, QueueResult.UNCHANGED))) {
                 val index = checkNotNull(p.next())
-                store.write(p.copy(running = true))
+                store.write(p.copy(mode = QueueMode.NORMAL))
                 session {
                     tick()
                     pause()
@@ -497,7 +592,7 @@ class WorldQueueTest : FunSpec({
                     tick()
                     complete(QueueResult.SKIPPED)
                 }
-                saved() shouldBe p.advance(index, QueueResult.DEFERRED).copy(running = true)
+                saved() shouldBe p.advance(index, QueueResult.DEFERRED).copy(mode = QueueMode.NORMAL)
             }
             issued shouldBe listOf(0, 0, 2, 2)
         }
@@ -505,7 +600,7 @@ class WorldQueueTest : FunSpec({
 
     test("a halt mid-pass protects only the interrupted position on resume without a restart") {
         withQueue {
-            store.write(legacy.copy(running = true))
+            store.write(legacy.copy(mode = QueueMode.NORMAL))
             session {
                 tick()
                 complete(QueueResult.CHANGED)
@@ -534,14 +629,14 @@ class WorldQueueTest : FunSpec({
                 legacy.copy(target = UUID.randomUUID()), legacy.copy(reference = UUID.randomUUID()),
                 legacy.copy(guardKey = queueGuardKey(settings, true, false, "1.21.11")),
             )) {
-                store.write(incompatible.copy(running = true))
+                store.write(incompatible.copy(mode = QueueMode.NORMAL))
                 session {
                     status().contains("queue rebuild") shouldBe true
                     tick()
                 }
                 saved() shouldBe incompatible
             }
-            store.write(legacy.copy(running = true))
+            store.write(legacy.copy(mode = QueueMode.NORMAL))
             every { engine.validateQueue(any(), any()) } throws IllegalStateException("block_protection_unavailable")
             session {
                 status().contains("block_protection_unavailable") shouldBe true
@@ -554,7 +649,7 @@ class WorldQueueTest : FunSpec({
 
     test("an unclean shutdown invalidates the history even for a durable running snapshot") {
         withQueue {
-            store.write(legacy.copy(running = true))
+            store.write(legacy.copy(mode = QueueMode.NORMAL))
             session(clean = false) {}
             session {
                 status().contains("История действий") shouldBe true
@@ -587,7 +682,7 @@ class WorldQueueTest : FunSpec({
 
     test("player progress counts the entire pass and the remaining retries, including blocked retries") {
         withQueue {
-            store.write(legacy.copy(running = true))
+            store.write(legacy.copy(mode = QueueMode.NORMAL))
             session {
                 playerStatus() shouldBe "Фоновая очередь · проверено 0 из 3 · отложено 0"
                 for (i in 0..1) {
@@ -613,7 +708,7 @@ class WorldQueueTest : FunSpec({
 
     test("a pause is not reported as complete during a checkpoint or rollback") {
         withQueue {
-            store.write(legacy.copy(running = true))
+            store.write(legacy.copy(mode = QueueMode.NORMAL))
             session {
                 tick()
                 pause()
@@ -630,7 +725,7 @@ class WorldQueueTest : FunSpec({
 
     test("a pending confirmation protects its area without stalling unrelated queue work") {
         withQueue {
-            store.write(legacy.copy(running = true))
+            store.write(legacy.copy(mode = QueueMode.NORMAL))
             session {
                 every { engine.manualPending } returns true
                 every { engine.awaitingConfirmation(legacy.chunk(1)) } returns true
@@ -655,7 +750,7 @@ class WorldQueueTest : FunSpec({
 
     test("restored work waits for manual commands and server load and stops on a protection change") {
         withQueue {
-            store.write(legacy.copy(running = true))
+            store.write(legacy.copy(mode = QueueMode.NORMAL))
             session {
                 every { engine.manualPending } returns true
                 every { engine.awaitingConfirmation(legacy.chunk(0)) } returns true
@@ -701,8 +796,9 @@ class WorldQueueTest : FunSpec({
     }
 
     test("if even the shutdown pause fails the old running file cannot revive on the next boot") {
-        withQueue {
-            store.write(legacy.copy(running = true))
+        for (mode in listOf(QueueMode.NORMAL, QueueMode.CLAIMS_ONLY)) withQueue {
+            session {}
+            store.write(legacy.copy(mode = mode))
             shouldThrow<ExecutionException> {
                 session {
                     blockStore()
@@ -715,7 +811,8 @@ class WorldQueueTest : FunSpec({
             unblockStore()
             saved().running shouldBe true
             session {
-                status().contains("История действий") shouldBe true
+                val reason = if (mode == QueueMode.NORMAL) "История действий" else "штатной остановки"
+                status().contains(reason) shouldBe true
                 tick()
             }
             saved() shouldBe legacy
@@ -770,6 +867,7 @@ private class QueueFixture(target: UUID, reference: UUID) {
     fun flush() = checkNotNull(callbacks.poll(5, SECONDS)).run()
     fun WorldQueue.pause() = command(listOf("queue", "pause")) {}
     fun WorldQueue.resume() = command(listOf("queue", "resume", "vanilla", legacy.id)) {}
+    fun WorldQueue.resumeClaims() = command(listOf("queue", "resume", "vanilla", legacy.id), onlyClaims = true) {}
 
     fun blockStore() {
         Files.move(store.path, root.resolve("held"))
@@ -790,9 +888,10 @@ private class QueueFixture(target: UUID, reference: UUID) {
         val activity = ActivityLedger(root.resolve("wilderness"))
         val queue = WorldQueue(plugin, tasks, settings.copy(adaptiveQueue = adaptive), activity, engine)
         try {
-            activity.start(activity.load().get(5, SECONDS))
+            val previous = activity.load().get(5, SECONDS)
+            activity.start(previous)
             activity.watch(legacy.target, 50)
-            queue.attach(queue.load().get(5, SECONDS))
+            queue.attach(queue.load().get(5, SECONDS), previous)
             queue.test()
         } finally {
             val drain = queue.closeAsync()

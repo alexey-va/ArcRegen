@@ -7,6 +7,8 @@ import java.util.BitSet
 import java.util.UUID
 import java.util.zip.CRC32C
 
+internal enum class QueueMode { PAUSED, NORMAL, CLAIMS_ONLY }
+
 /** The cursor, retry mask and permission to continue share one atomic snapshot. */
 internal data class QueuePlan(
     val target: UUID,
@@ -18,8 +20,9 @@ internal data class QueuePlan(
     val guardKey: Long = 0,
     // Same indices as the original masks, always behind cursor. Never mutate a published snapshot.
     val deferred: BitSet = BitSet(), val retryFrom: Int = 0,
-    val running: Boolean = false,
+    val mode: QueueMode = QueueMode.PAUSED,
 ) {
+    val running get() = mode != QueueMode.PAUSED
     val remaining get() = total - changed - unchanged - skipped
     val id get() = created.toString(36)
 
@@ -136,8 +139,9 @@ internal fun queueStore(root: Path) = AtomicFileStore(
 
 private const val MAGIC = 0x41525131 // ARQ1
 private const val WITH_DEFERRED = 0x41525132 // ARQ2
-// ARQ3 uses the same body, with or without a retry section. Older formats never grant a start.
-private const val RUNNING = 0x41525133
+// Both running formats keep the same checksummed body. ARQ1/2 never grant a start.
+private const val RUNNING = 0x41525133 // ARQ3
+private const val RUNNING_CLAIMS_ONLY = 0x41525134 // ARQ4
 private const val HEADER = 4 + 16 * 2 + 8 * 2 + 9 * 4 + 4
 private const val RECORD = 8 + 128
 private fun ByteArray.checksum() = CRC32C().also { it.update(this, 0, size - 4) }.value.toInt()
@@ -150,6 +154,7 @@ internal fun encodePlan(plan: QueuePlan): ByteArray = with(plan) {
     val b = ByteBuffer.allocate(HEADER + RECORD * regions.size + extra)
     require(!running || remaining > 0 && next() != null)
     b.putInt(when {
+        mode == QueueMode.CLAIMS_ONLY -> RUNNING_CLAIMS_ONLY
         running -> RUNNING
         extra == 0 -> MAGIC
         else -> WITH_DEFERRED
@@ -174,7 +179,12 @@ internal fun decodePlan(bytes: ByteArray): QueuePlan {
         "Повреждена очередь восстановления"
     }
     val magic = b.int
-    require(magic == MAGIC || magic == WITH_DEFERRED || magic == RUNNING)
+    val mode = when (magic) {
+        MAGIC, WITH_DEFERRED -> QueueMode.PAUSED
+        RUNNING -> QueueMode.NORMAL
+        RUNNING_CLAIMS_ONLY -> QueueMode.CLAIMS_ONLY
+        else -> throw IllegalArgumentException("Неизвестный формат очереди восстановления")
+    }
     val target = UUID(b.long, b.long)
     val reference = UUID(b.long, b.long)
     val created = b.long
@@ -217,7 +227,7 @@ internal fun decodePlan(bytes: ByteArray): QueuePlan {
     }
     require(changed + same + skipped + deferred.cardinality() == before)
     val plan = QueuePlan(target, reference, created, regions, outside, lands, wg, total, cursor, changed, same, skipped,
-        guardKey, deferred, retryFrom, running = magic == RUNNING)
+        guardKey, deferred, retryFrom, mode)
     require(!plan.running || plan.remaining > 0 && plan.next() != null)
     return plan
 }

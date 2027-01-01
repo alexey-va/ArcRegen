@@ -29,9 +29,9 @@ internal class WorldQueue(
     private var filter: QueueFilter? = null
     private var filling = false
     private val running get() = plan?.running == true
-    // Console opt-ins expire on pause or restart. ARQ snapshots never grant exceptions.
+    private val claimsOnly get() = plan?.mode == QueueMode.CLAIMS_ONLY
+    // Entity exceptions still expire on pause or restart.
     private var allowedEntities = emptySet<EntityType>()
-    private var claimsOnly = false
     private var waitingForPlayer = false
     private var waitingForApproval = false
     private var write: CompletableFuture<QueuePlan>? = null
@@ -77,13 +77,17 @@ internal class WorldQueue(
         }
     }
 
-    fun attach(saved: QueuePlan?) {
+    fun attach(saved: QueuePlan?, previous: ActivityLedger.Snapshot) {
         plan = saved ?: return
         // Even a paused file can be from a shutdown mid-edit, before the first result or with prior deferrals.
         recoveryHead = saved.next()
         if (saved.running) {
             try {
-                resumeTarget(saved)
+                // An older history gap is allowed, but a failed pause can leave a stale running file.
+                if (claimsOnly) check(previous.clean && saved.target in previous.coverage) {
+                    "Нет подтверждения штатной остановки. Проверьте очередь перед продолжением с $CLAIMS_ONLY"
+                }
+                resumeTarget(saved, claimsOnly)
             } catch (error: Exception) {
                 failed("resume", error)
                 checkpoint()
@@ -217,7 +221,7 @@ internal class WorldQueue(
             plugin.server.minecraftVersion, engine.blockProviders.names())
     }
 
-    private fun resumeTarget(p: QueuePlan, onlyClaims: Boolean = false): World {
+    private fun resumeTarget(p: QueuePlan, onlyClaims: Boolean): World {
         val (target, reference) = worlds()
         check(p.matches(target.uid, reference.uid, guardKey())) {
             "Изменились мир, эталон, версия или защиты. Перепроверьте очередь через queue rebuild"
@@ -225,6 +229,7 @@ internal class WorldQueue(
         check(p.created <= System.currentTimeMillis() && (onlyClaims || activity.covers(p.target, p.created))) {
             "История действий после сканирования неполная"
         }
+        if (onlyClaims) engine.requireClaimsOnlySupport()
         return target
     }
 
@@ -233,10 +238,9 @@ internal class WorldQueue(
         if (current.running) {
             pace.reset()
             allowedEntities = emptySet()
-            claimsOnly = false
             waitingForPlayer = false
             waitingForApproval = false
-            plan = current.copy(running = false)
+            plan = current.copy(mode = QueueMode.PAUSED)
             dirty = true
         }
     }
@@ -273,13 +277,11 @@ internal class WorldQueue(
                 check(!dirty) { "Не сохранён прогресс. Повторите /arcregen queue pause" }
                 if (onlyClaims) {
                     require(allowed.isEmpty()) { "$CLAIMS_ONLY используется отдельно" }
-                    engine.requireClaimsOnlySupport()
                     plugin.logger.info("$CLAIMS_ONLY · ${target.name} · ${p.id} · осталось=${p.remaining}, " +
                         "буфер приватов=${settings.claimRadius}, постройки и вещи вне приватов могут исчезнуть")
                 }
-                plan = p.resumed().copy(running = true)
+                plan = p.resumed().copy(mode = if (onlyClaims) QueueMode.CLAIMS_ONLY else QueueMode.NORMAL)
                 allowedEntities = allowed
-                claimsOnly = onlyClaims
                 fault = null
                 dirty = true
                 checkpoint(reply)
@@ -389,15 +391,10 @@ internal class WorldQueue(
         }
     }
 
-    // A restart must not silently switch a claims-only pass to the normal rule
-    // for WorldGuard (intersection without the extra buffer). Persist only its pause.
-    private fun diskPlan(current: QueuePlan) = if (claimsOnly) current.copy(running = false) else current
-
     private fun checkpoint(onStarted: ((String) -> Unit)? = null) {
         if (!dirty || writing) return
         val current = checkNotNull(plan)
-        val snapshot = diskPlan(current)
-        val saving = io.submit { store.write(snapshot) }
+        val saving = io.submit { store.write(current) }
         write = saving
         saving.whenComplete { _, failure ->
             tasks.runSync(token) {
@@ -420,11 +417,11 @@ internal class WorldQueue(
     fun closeAsync(): CompletableFuture<Unit> {
         if (closed) return io.closeAsync()
         closed = true
-        val pending = plan?.takeIf { dirty }?.let(::diskPlan)
+        val pending = plan?.takeIf { dirty }
         val saving = write
         return if (pending == null) io.closeAsync() else io.closeAsync {
             // The serial worker has drained. Its callback may never reach the stopped game thread.
-            store.write(if (saving?.isCompletedExceptionally == true) pending.copy(running = false) else pending)
+            store.write(if (saving?.isCompletedExceptionally == true) pending.copy(mode = QueueMode.PAUSED) else pending)
         }
     }
 }
