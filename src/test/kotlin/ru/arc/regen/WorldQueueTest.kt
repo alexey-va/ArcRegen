@@ -254,6 +254,24 @@ class WorldQueueTest : FunSpec({
         }
     }
 
+    test("shutdown during a queue rollback revokes resume before the HALT callback") {
+        for (rollingBack in listOf(false, true)) withQueue {
+            store.write(legacy)
+            session {
+                resumeClaims()
+                flush()
+                tick()
+                every { engine.queueStopPending } returns rollingBack
+                // The native writer has not delivered a result when the server stops.
+            }
+            saved().running shouldBe !rollingBack
+            saved().next() shouldBe 0
+            every { engine.queueStopPending } returns false
+            session { tick() }
+            issued shouldBe if (rollingBack) listOf(0) else listOf(0, 0)
+        }
+    }
+
     test("only the confirmed run gets the selected entity exceptions, including its retry") {
         withQueue {
             val types = setOf(EntityType.PIG, EntityType.CHEST_MINECART)

@@ -417,6 +417,10 @@ internal class WorldQueue(
     fun closeAsync(): CompletableFuture<Unit> {
         if (closed) return io.closeAsync()
         closed = true
+        if (running && engine.queueStopPending) {
+            stop()
+            plugin.logger.warning("Остановка сервера во время отмены или отката. Очередь на паузе, проверьте текущий чанк")
+        }
         val pending = plan?.takeIf { dirty }
         val saving = write
         return if (pending == null) io.closeAsync() else io.closeAsync {

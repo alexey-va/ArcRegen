@@ -88,6 +88,10 @@ internal class RegenEngine(
     private var closed = false
     val busy get() = active != null || waiting != null
     val queueBusy get() = active?.queuedAt != null
+    // A shutdown can interrupt compensation before the completion callback reports HALT.
+    val queueStopPending get() = active?.let {
+        it.queuedAt != null && (it.cancelled || it.current?.rollingBack == true)
+    } == true
     val manualPending get() = pending.pending
     val manualBusy get() = active?.owner != null || waiting != null
     fun awaitingConfirmation(id: ChunkId) = pending.protects(id)
@@ -610,6 +614,7 @@ internal class RegenEngine(
         var queueRollback: QueueRollback? = null
             private set
         private var stopped: Throwable? = null
+        val rollingBack get() = stopped != null
         private var undoIndex = -1
         private var undoTiles: Set<Int> = emptySet()
         private var failedBatch = Int.MAX_VALUE
@@ -624,7 +629,7 @@ internal class RegenEngine(
         private var actorBounds: BoundingBox? = null
 
         fun stage() = when {
-            stopped != null -> "rollback"
+            rollingBack -> "rollback"
             interrupted -> "interrupted"
             destination == null -> "load_target"
             comparing == null -> "snapshot"
@@ -672,7 +677,7 @@ internal class RegenEngine(
             }
         }
         private fun step(): Boolean {
-            if (stopped != null) return undoStep()
+            if (rollingBack) return undoStep()
             return try {
                 forwardStep()
             } catch (failure: Exception) {
